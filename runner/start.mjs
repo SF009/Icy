@@ -118,22 +118,36 @@ const children = [];
 
 function start(name, command, args, { env = {}, onOutput } = {}) {
   const child = spawn(command, args, { cwd: ROOT, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
-  const handle = chunk => {
+  const handle = streamName => chunk => {
     const text = chunk.toString();
-    fs.appendFileSync(path.join(RUNTIME, `${name}.log`), text);
+    try {
+      fs.appendFileSync(path.join(RUNTIME, `${name}.log`), text);
+    } catch (error) {
+      log(`${name} could not write its log: ${error.message}`);
+    }
+    // Mirror both streams into Actions. Prefixing the stream makes the real
+    // cloudflared failure distinguishable from the runner's own messages.
+    for (const line of text.split(/\r?\n/).filter(Boolean)) {
+      log(`[${name}:${streamName}] ${line}`);
+    }
     onOutput?.(text);
   };
-  child.stdout.on("data", handle);
-  child.stderr.on("data", handle);
-  child.on("exit", (code, signal) => {
+  child.stdout.on("data", handle("stdout"));
+  child.stderr.on("data", handle("stderr"));
+  child.on("error", error => {
+    log(`${name} spawn error: ${error.stack || error.message}`);
+    if (!shuttingDown) void shutdown(`${name} could not start`, 1);
+  });
+  // `close` fires after stdout/stderr have closed. Using `exit` here can start
+  // shutdown while cloudflared's final diagnostic is still buffered.
+  child.on("close", (code, signal) => {
     if (shuttingDown) return;
-    log(`${name} exited (code=${code} signal=${signal})`);
+    log(`${name} closed (code=${code} signal=${signal})`);
     void shutdown(`${name} exited`, 1);
   });
   children.push(child);
   return child;
 }
-
 function waitForPort(port, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve, reject) => {
