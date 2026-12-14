@@ -1,0 +1,323 @@
+// Runner orchestrator: starts Xray + the relay + a Cloudflare Quick Tunnel,
+// then publishes the resulting share links to the `config` branch so the
+// GitHub Pages site (the repo's deploy address) always shows the live link.
+//
+//   node runner/start.mjs            start everything, heartbeat until killed
+//   node runner/start.mjs --offline  mark the published config as offline
+//
+// No npm dependencies: Node built-ins only.
+
+import { spawn, execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildLinks } from "./links.mjs";
+import { VLESS, VMESS } from "./routes.mjs";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const RUNTIME = path.join(process.env.RUNNER_TEMP || os.tmpdir(), "config-runner");
+const LINKS_FILE = path.join(RUNTIME, "links.json");
+
+const XRAY_BIN = process.env.XRAY_BIN || "xray";
+const CLOUDFLARED_BIN = process.env.CLOUDFLARED_BIN || "cloudflared";
+const RELAY_PORT = Number(process.env.RELAY_PORT || 8080);
+const TAG = process.env.CONFIG_TAG || "GH-Runner";
+const HEARTBEAT_SECONDS = Math.max(30, Number(process.env.HEARTBEAT_SECONDS || 120));
+const DURATION_MINUTES = Number(process.env.DURATION_MINUTES || 330);
+const PUBLISH = (process.env.PUBLISH ?? "true") !== "false";
+const BRANCH = process.env.CONFIG_BRANCH || "config";
+const BOT = ["-c", "user.name=github-actions[bot]", "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com"];
+
+const log = message => console.log(`[runner] ${message}`);
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function git(args, cwd = ROOT) {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function tryGit(args, cwd = ROOT) {
+  try {
+    return git(args, cwd);
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------- publishing
+
+/**
+ * Publishes `state` as a single-commit orphan branch. A fresh repository is
+ * used so the branch never accumulates history, and the credentials that
+ * actions/checkout configured for this workspace are reused for the push.
+ */
+function publish(state, message) {
+  if (!PUBLISH) {
+    log("PUBLISH=false, skipping git publish");
+    return;
+  }
+
+  const dir = path.join(RUNTIME, "publish");
+  const remote = tryGit(["config", "--get", "remote.origin.url"]);
+  if (!remote) throw new Error("no origin remote: run this inside a checkout");
+
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  git(["init", "-q", "-b", "publish", dir], ROOT);
+  git(["remote", "add", "origin", remote], dir);
+  const extraHeaders = tryGit(["config", "--get-all", "http.https://github.com/.extraheader"]);
+  for (const header of (extraHeaders || "").split("\n").filter(Boolean)) {
+    git(["config", "--add", "http.https://github.com/.extraheader", header], dir);
+  }
+
+  fs.writeFileSync(path.join(dir, "config.json"), `${JSON.stringify(state, null, 2)}\n`);
+  fs.writeFileSync(path.join(dir, "sub.txt"), `${state.subscription}\n`);
+  git(["add", "--", "config.json", "sub.txt"], dir);
+  git([...BOT, "commit", "-q", "-m", message], dir);
+  git(["push", "--force", "--quiet", "origin", `HEAD:refs/heads/${BRANCH}`], dir);
+  log(`published ${state.status} state to origin/${BRANCH}`);
+}
+
+/** Marks the currently published config as offline without losing its links. */
+function publishOffline() {
+  if (!PUBLISH) return;
+  const dir = path.join(RUNTIME, "offline");
+  const remote = tryGit(["config", "--get", "remote.origin.url"]);
+  if (!remote) return;
+
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  git(["init", "-q", "-b", "publish", dir], ROOT);
+  git(["remote", "add", "origin", remote], dir);
+  const extraHeaders = tryGit(["config", "--get-all", "http.https://github.com/.extraheader"]);
+  for (const header of (extraHeaders || "").split("\n").filter(Boolean)) {
+    git(["config", "--add", "http.https://github.com/.extraheader", header], dir);
+  }
+
+  if (tryGit(["fetch", "--depth=1", "origin", BRANCH], dir) === null) {
+    log(`origin/${BRANCH} does not exist yet, nothing to mark offline`);
+    return;
+  }
+  git(["checkout", "-q", "FETCH_HEAD"], dir);
+
+  const file = path.join(dir, "config.json");
+  if (!fs.existsSync(file)) return;
+  const state = { ...JSON.parse(fs.readFileSync(file, "utf8")), status: "offline", updatedAt: new Date().toISOString() };
+  fs.writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
+  git(["add", "--", "config.json"], dir);
+  git([...BOT, "commit", "-q", "-m", "runner stopped: mark config offline"], dir);
+  git(["push", "--quiet", "origin", `HEAD:refs/heads/${BRANCH}`], dir);
+  log(`marked origin/${BRANCH} offline`);
+}
+
+// ------------------------------------------------------------------ children
+
+const children = [];
+
+function start(name, command, args, { env = {}, onOutput } = {}) {
+  const child = spawn(command, args, { cwd: ROOT, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+  const handle = chunk => {
+    const text = chunk.toString();
+    fs.appendFileSync(path.join(RUNTIME, `${name}.log`), text);
+    onOutput?.(text);
+  };
+  child.stdout.on("data", handle);
+  child.stderr.on("data", handle);
+  child.on("exit", (code, signal) => {
+    if (shuttingDown) return;
+    log(`${name} exited (code=${code} signal=${signal})`);
+    void shutdown(`${name} exited`, 1);
+  });
+  children.push(child);
+  return child;
+}
+
+function waitForPort(port, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const attempt = () => {
+      const socket = net.connect(port, "127.0.0.1");
+      socket.once("connect", () => { socket.destroy(); resolve(); });
+      socket.once("error", () => {
+        socket.destroy();
+        if (Date.now() > deadline) reject(new Error(`port ${port} did not open within ${timeoutMs}ms`));
+        else setTimeout(attempt, 500);
+      });
+    };
+    attempt();
+  });
+}
+
+async function waitForHealth(timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${RELAY_PORT}/healthz`);
+      if (response.ok) return;
+    } catch { /* relay not up yet */ }
+    await sleep(500);
+  }
+  throw new Error("relay health check timed out");
+}
+
+function readTunnelUrl() {
+  try {
+    const logText = fs.readFileSync(path.join(RUNTIME, "cloudflared.log"), "utf8");
+    return logText.match(/https:\/\/[-a-z0-9]+\.trycloudflare\.com/i)?.[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function waitForTunnelUrl(timeoutMs = 120000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const url = readTunnelUrl();
+    if (url) return url;
+    await sleep(1000);
+  }
+  throw new Error("cloudflared did not print a Quick Tunnel URL");
+}
+
+// A Quick Tunnel is announced before the edge route is live, so the link is
+// only published once the public URL actually answers.
+async function waitForPublicHealth(publicUrl, timeoutMs = 90000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`${publicUrl}/healthz`);
+      if (response.ok) return;
+    } catch { /* edge route not live yet */ }
+    await sleep(3000);
+  }
+  throw new Error(`${publicUrl} did not become reachable`);
+}
+
+// ---------------------------------------------------------------------- main
+
+let shuttingDown = false;
+let state = null;
+
+async function shutdown(reason, code = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log(`shutting down: ${reason}`);
+  try {
+    if (state) publish({ ...state, status: "offline", updatedAt: new Date().toISOString() }, "runner stopped: mark config offline");
+  } catch (error) {
+    log(`could not publish offline state: ${error.message}`);
+  }
+  for (const child of children) child.kill("SIGTERM");
+  await sleep(300);
+  process.exit(code);
+}
+
+async function run() {
+  // A fresh runtime dir guarantees no stale tunnel URL or log is reused.
+  fs.rmSync(RUNTIME, { recursive: true, force: true });
+  fs.mkdirSync(RUNTIME, { recursive: true });
+
+  const uuid = process.env.CONFIG_UUID || crypto.randomUUID();
+  const template = fs.readFileSync(path.join(ROOT, "runner", "xray.template.json"), "utf8");
+  const config = template
+    .replaceAll("{{UUID}}", uuid)
+    .replaceAll("{{VLESS_PATH}}", VLESS.path)
+    .replaceAll("{{VMESS_PATH}}", VMESS.path);
+  const xrayConfig = path.join(RUNTIME, "xray.json");
+  fs.writeFileSync(xrayConfig, config);
+
+  log("starting xray");
+  start("xray", XRAY_BIN, ["run", "-c", xrayConfig]);
+  await waitForPort(VLESS.port);
+  await waitForPort(VMESS.port);
+
+  log("starting relay");
+  start("relay", process.execPath, [path.join(ROOT, "runner", "relay.mjs")], {
+    env: { RELAY_PORT: String(RELAY_PORT), LINKS_FILE }
+  });
+  await waitForHealth();
+
+  log("starting cloudflared quick tunnel");
+  const extraArgs = (process.env.CLOUDFLARED_EXTRA_ARGS || "").split(" ").filter(Boolean);
+  start("cloudflared", CLOUDFLARED_BIN, ["tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${RELAY_PORT}`, ...extraArgs]);
+  const publicUrl = await waitForTunnelUrl();
+  const host = new URL(publicUrl).hostname;
+  log(`tunnel announced: ${publicUrl}`);
+  await waitForPublicHealth(publicUrl);
+  log("tunnel is reachable");
+
+  const { links, subscription } = buildLinks({ uuid, host, vlessPath: VLESS.path, vmessPath: VMESS.path, tag: TAG });
+  const startedAt = new Date();
+  state = {
+    status: "online",
+    tag: TAG,
+    publicUrl,
+    startedAt: startedAt.toISOString(),
+    expiresAt: new Date(startedAt.getTime() + DURATION_MINUTES * 60_000).toISOString(),
+    heartbeatSeconds: HEARTBEAT_SECONDS,
+    updatedAt: startedAt.toISOString(),
+    run: {
+      repository: process.env.GITHUB_REPOSITORY ?? null,
+      runId: process.env.GITHUB_RUN_ID ?? null,
+      sha: process.env.GITHUB_SHA ?? null
+    },
+    subscriptionUrl: `${publicUrl}/sub`,
+    subscription,
+    links
+  };
+
+  fs.writeFileSync(LINKS_FILE, JSON.stringify(state, null, 2));
+  publish(state, `config online: ${host}`);
+
+  for (const link of links) console.log(`[runner] ${link.name}: ${link.uri}`);
+  console.log(`[runner] subscription: ${state.subscriptionUrl}`);
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    const rows = links.map(link => `| ${link.name} | \`${link.uri}\` |`).join("\n");
+    fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
+      "## Config runner is live",
+      "",
+      `- Tunnel: ${publicUrl}`,
+      `- Subscription: ${state.subscriptionUrl}`,
+      `- Expires: ${state.expiresAt}`,
+      "",
+      "| Config | Link |",
+      "| --- | --- |",
+      rows,
+      ""
+    ].join("\n"));
+  }
+
+  const heartbeat = setInterval(() => {
+    state = { ...state, updatedAt: new Date().toISOString() };
+    fs.writeFileSync(LINKS_FILE, JSON.stringify(state, null, 2));
+    try {
+      publish(state, `heartbeat ${state.updatedAt}`);
+    } catch (error) {
+      log(`heartbeat publish failed: ${error.message}`);
+    }
+  }, HEARTBEAT_SECONDS * 1000);
+
+  // The workflow keeps this process alive until the job timeout or a cancel.
+  await new Promise(resolve => setTimeout(resolve, DURATION_MINUTES * 60_000));
+  clearInterval(heartbeat);
+  await shutdown("duration elapsed");
+}
+
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+
+const offlineMode = process.argv.includes("--offline");
+try {
+  if (offlineMode) {
+    fs.mkdirSync(RUNTIME, { recursive: true });
+    publishOffline();
+  } else {
+    await run();
+  }
+} catch (error) {
+  log(`fatal: ${error.message}`);
+  if (state) await shutdown("fatal error", 1);
+  process.exit(1);
+}
