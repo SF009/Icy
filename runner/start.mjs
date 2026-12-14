@@ -46,6 +46,14 @@ function tryGit(args, cwd = ROOT) {
   }
 }
 
+// The temporary publisher repositories must use the same object format as
+// the checked-out repository (which matches origin). GitHub rejects pushes
+// between SHA-1 and SHA-256 repositories.
+const GIT_OBJECT_FORMAT = git(["rev-parse", "--show-object-format"]);
+if (!["sha1", "sha256"].includes(GIT_OBJECT_FORMAT)) {
+  throw new Error(`unsupported Git object format: ${GIT_OBJECT_FORMAT}`);
+}
+
 // ---------------------------------------------------------------- publishing
 
 /**
@@ -65,7 +73,7 @@ function publish(state, message) {
 
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
-  git(["init", "-q", "-b", "publish", dir], ROOT);
+  git(["init", `--object-format=${GIT_OBJECT_FORMAT}`, "-q", "-b", "publish", dir], ROOT);
   git(["remote", "add", "origin", remote], dir);
   const extraHeaders = tryGit(["config", "--get-all", "http.https://github.com/.extraheader"]);
   for (const header of (extraHeaders || "").split("\n").filter(Boolean)) {
@@ -89,7 +97,7 @@ function publishOffline() {
 
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
-  git(["init", "-q", "-b", "publish", dir], ROOT);
+  git(["init", `--object-format=${GIT_OBJECT_FORMAT}`, "-q", "-b", "publish", dir], ROOT);
   git(["remote", "add", "origin", remote], dir);
   const extraHeaders = tryGit(["config", "--get-all", "http.https://github.com/.extraheader"]);
   for (const header of (extraHeaders || "").split("\n").filter(Boolean)) {
