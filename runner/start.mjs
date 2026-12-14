@@ -116,7 +116,8 @@ function publishOffline() {
 
 const children = [];
 
-function start(name, command, args, { env = {}, onOutput } = {}) {
+function start(name, command, args, { env = {}, onOutput, fatalOnExit = true } = {}) {
+  const shouldShutdownOnExit = () => typeof fatalOnExit === "function" ? Boolean(fatalOnExit()) : Boolean(fatalOnExit);
   const child = spawn(command, args, { cwd: ROOT, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
   const handle = streamName => chunk => {
     const text = chunk.toString();
@@ -136,14 +137,14 @@ function start(name, command, args, { env = {}, onOutput } = {}) {
   child.stderr.on("data", handle("stderr"));
   child.on("error", error => {
     log(`${name} spawn error: ${error.stack || error.message}`);
-    if (!shuttingDown) void shutdown(`${name} could not start`, 1);
+    if (!shuttingDown && shouldShutdownOnExit()) void shutdown(`${name} could not start`, 1);
   });
   // `close` fires after stdout/stderr have closed. Using `exit` here can start
   // shutdown while cloudflared's final diagnostic is still buffered.
   child.on("close", (code, signal) => {
     if (shuttingDown) return;
     log(`${name} closed (code=${code} signal=${signal})`);
-    void shutdown(`${name} exited`, 1);
+    if (shouldShutdownOnExit()) void shutdown(`${name} exited`, 1);
   });
   children.push(child);
   return child;
@@ -185,14 +186,94 @@ function readTunnelUrl() {
   }
 }
 
-async function waitForTunnelUrl(timeoutMs = 120000) {
+async function waitForTunnelUrl(timeoutMs = 120000, child = null) {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const url = readTunnelUrl();
-    if (url) return url;
-    await sleep(1000);
+  let closed = null;
+  const onClose = (code, signal) => { closed = { code, signal }; };
+  if (child) {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      closed = { code: child.exitCode, signal: child.signalCode };
+    } else {
+      child.once("close", onClose);
+    }
   }
-  throw new Error("cloudflared did not print a Quick Tunnel URL");
+  try {
+    while (Date.now() < deadline) {
+      const url = readTunnelUrl();
+      if (url) return url;
+      if (closed) {
+        let output = "";
+        try { output = fs.readFileSync(path.join(RUNTIME, "cloudflared.log"), "utf8"); } catch {}
+        throw new Error(
+          `cloudflared closed before publishing a Quick Tunnel URL (code=${closed.code} signal=${closed.signal}).\n` +
+          output.slice(-6000)
+        );
+      }
+      await sleep(500);
+    }
+    throw new Error(`cloudflared did not print a Quick Tunnel URL within ${timeoutMs}ms`);
+  } finally {
+    if (child) child.off("close", onClose);
+  }
+}
+
+async function stopTunnelAttempt(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const closed = new Promise(resolve => child.once("close", resolve));
+  child.kill("SIGTERM");
+  const timedOut = await Promise.race([closed.then(() => false), sleep(5000).then(() => true)]);
+  if (timedOut && child.exitCode === null && child.signalCode === null) {
+    child.kill("SIGKILL");
+    await Promise.race([closed, sleep(2000)]);
+  }
+}
+
+async function startQuickTunnelWithRetry(extraArgs) {
+  const maxAttempts = 4;
+  const backoffMs = [60000, 120000, 240000];
+  const logFile = path.join(RUNTIME, "cloudflared.log");
+  const commandArgs = [
+    "tunnel", "--no-autoupdate", "--url",
+    `http://127.0.0.1:${RELAY_PORT}`,
+    ...extraArgs
+  ];
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    // Never let a stale URL from a previous failed attempt be accepted.
+    fs.writeFileSync(logFile, "");
+    log(`starting Cloudflare Quick Tunnel (attempt ${attempt}/${maxAttempts})`);
+    let tunnelReady = false;
+    const child = start("cloudflared", CLOUDFLARED_BIN, commandArgs, { fatalOnExit: () => tunnelReady });
+
+    try {
+      const publicUrl = await waitForTunnelUrl(120000, child);
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(`cloudflared exited immediately after announcing ${publicUrl} (code=${child.exitCode} signal=${child.signalCode})`);
+      }
+      tunnelReady = true;
+      log(`Quick Tunnel URL obtained on attempt ${attempt}/${maxAttempts}`);
+      return publicUrl;
+    } catch (error) {
+      let output = "";
+      try { output = fs.readFileSync(logFile, "utf8"); } catch {}
+      await stopTunnelAttempt(child);
+      const diagnostic = `${error.message}\n${output}`;
+      const isRateLimited = /\b429\b|Tunnelstore request failed|rate.?limit/i.test(diagnostic);
+
+      if (!isRateLimited || attempt === maxAttempts) {
+        throw new Error(
+          `Cloudflare Quick Tunnel provisioning failed${isRateLimited ? ` after ${attempt} rate-limited attempts` : ""}.\n` +
+          diagnostic.slice(-8000)
+        );
+      }
+
+      const delay = backoffMs[attempt - 1];
+      log(`Cloudflare rejected Quick Tunnel provisioning with HTTP 429; retrying in ${Math.round(delay / 1000)}s (${attempt + 1}/${maxAttempts})`);
+      await sleep(delay);
+    }
+  }
+
+  throw new Error("Cloudflare Quick Tunnel could not be provisioned after retries");
 }
 
 // A Quick Tunnel is announced before the edge route is live, so the link is
@@ -253,10 +334,9 @@ async function run() {
   });
   await waitForHealth();
 
-  log("starting cloudflared quick tunnel");
+  log("starting cloudflared quick tunnel with bounded 429 retries");
   const extraArgs = (process.env.CLOUDFLARED_EXTRA_ARGS || "").split(" ").filter(Boolean);
-  start("cloudflared", CLOUDFLARED_BIN, ["tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${RELAY_PORT}`, ...extraArgs]);
-  const publicUrl = await waitForTunnelUrl();
+  const publicUrl = await startQuickTunnelWithRetry(extraArgs);
   const host = new URL(publicUrl).hostname;
   log(`tunnel announced: ${publicUrl}`);
   await waitForPublicHealth(publicUrl);
