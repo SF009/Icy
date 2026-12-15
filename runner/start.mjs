@@ -600,9 +600,9 @@ async function resolveTunnelHostViaDoh(host) {
 }
 
 async function diagnoseTunnelDNS(host) {
-  // This diagnostic is deliberately delayed until authoritative DNS confirms
-  // publication, so it cannot cache a premature NXDOMAIN for the random host.
-  log(`DNS diagnostics after authoritative publication: ${host}`);
+  // Run diagnostics only after the public health endpoint has worked. This
+  // keeps startup DNS propagation separate from the local Xray/relay checks.
+  log(`DNS diagnostics after successful public health check: ${host}`);
   log(`System DNS servers: ${dns.getServers().join(", ") || "OS default"}`);
 
   let lookupTimer = null;
