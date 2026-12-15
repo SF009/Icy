@@ -510,6 +510,7 @@ function httpsGetWithPinnedAddress(hostname, address, requestPath, accept = "*/*
         chunks.push(buffer.subarray(0, remaining));
         size += Math.min(buffer.length, remaining);
       });
+      response.on("error", reject);
       response.on("end", () => {
         resolve({
           statusCode: response.statusCode || 0,
@@ -518,11 +519,12 @@ function httpsGetWithPinnedAddress(hostname, address, requestPath, accept = "*/*
       });
     });
 
-    request.setTimeout(timeoutMs, () => {
+    const timer = setTimeout(() => {
       const error = new Error(`HTTPS request to ${hostname} timed out after ${timeoutMs}ms`);
       error.code = "ETIMEDOUT";
       request.destroy(error);
-    });
+    }, timeoutMs);
+    request.on("close", () => clearTimeout(timer));
     request.on("error", reject);
     request.end();
   });
