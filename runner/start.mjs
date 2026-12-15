@@ -226,9 +226,14 @@ function start(name, command, args, { env = {}, onOutput, fatalOnExit = true } =
   const shouldShutdownOnExit = () =>
     typeof fatalOnExit === "function" ? Boolean(fatalOnExit()) : Boolean(fatalOnExit);
 
+  const childEnv = { ...process.env, ...env };
+  // The Cloudflare token is consumed by the orchestrator and written to a
+  // mode-0600 token file. Never leak it into Xray/relay/cloudflared child envs.
+  delete childEnv.CLOUDFLARE_TUNNEL_TOKEN;
+
   const child = spawn(command, args, {
     cwd: ROOT,
-    env: { ...process.env, ...env },
+    env: childEnv,
     stdio: ["ignore", "pipe", "pipe"]
   });
 
@@ -354,8 +359,7 @@ async function waitForTunnelConnection(child, timeoutMs = 60000) {
         return;
       }
 
-      // A printed trycloudflare URL does not, by itself, prove that the
-      // connector has registered its edge connection.
+      // Wait for a real edge registration; printing a URL is not sufficient.
       await sleep(500);
     }
 
@@ -717,6 +721,7 @@ async function waitForPublicHealth(session, timeoutMs = PUBLIC_HEALTH_TIMEOUT_MS
 
 function requireNamedTunnelConfig() {
   const token = process.env.CLOUDFLARE_TUNNEL_TOKEN?.trim();
+  delete process.env.CLOUDFLARE_TUNNEL_TOKEN;
   const rawHostname = process.env.CONFIG_PUBLIC_HOSTNAME?.trim();
   if (!token) throw new Error("Missing GitHub Actions secret CLOUDFLARE_TUNNEL_TOKEN. Create a Cloudflare Named Tunnel and add its token as a repository Actions secret.");
   if (!rawHostname) throw new Error("Missing GitHub Actions repository variable CONFIG_PUBLIC_HOSTNAME. Set it to the public hostname configured on your Cloudflare Tunnel.");
