@@ -804,13 +804,15 @@ async function waitForPublicHealth(session, timeoutMs = PUBLIC_HEALTH_TIMEOUT_MS
     "health"
   );
 
-  if (lastDohResult?.confirmedNxDomain) {
-    // Both independent public DoH resolvers returned NXDOMAIN for both A and
-    // AAAA. Recreating the tunnel cannot fix an unpublished Cloudflare hostname
-    // and only increases the chance of HTTP 429 provisioning rate limits.
+  if (lastDohResult && lastDohResult.addresses.length === 0) {
+    // If both independent DoH services report NXDOMAIN, the hostname is not
+    // published. If neither can return an address for another reason, creating
+    // more Quick Tunnels still cannot be validated and risks HTTP 429 limits.
     timeoutError.retryable = false;
-    timeoutError.stage = "dns-publication";
-    timeoutError.message += "; Cloudflare and Google DoH both returned NXDOMAIN for A and AAAA; stopping to avoid provisioning more Quick Tunnels";
+    timeoutError.stage = lastDohResult.confirmedNxDomain ? "dns-publication" : "dns-diagnostics";
+    timeoutError.message += lastDohResult.confirmedNxDomain
+      ? "; Cloudflare and Google DoH both returned NXDOMAIN for A and AAAA; stopping to avoid provisioning more Quick Tunnels"
+      : `; neither Cloudflare nor Google DoH returned a usable IP address (${lastDohResult.summary}); stopping to avoid provisioning more Quick Tunnels`;
   }
 
   throw timeoutError;
