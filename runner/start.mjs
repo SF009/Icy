@@ -590,13 +590,13 @@ async function resolveTunnelHostViaDoh(host) {
   const summary = resolvers.map(resolver =>
     `${resolver.label}[${resolver.queries.map(query =>
       `${query.type}=${query.statusName}${query.addresses.length ? `(${query.addresses.join(",")})` : ""}`
-    ).join("/") }]`
+    ).join("/")}]`
   ).join("; ");
-  const authoritativeNegative = resolvers.length === DOH_RESOLVERS.length &&
+  const confirmedNxDomain = resolvers.length === DOH_RESOLVERS.length &&
     resolvers.every(resolver => resolver.queries.length === 2 &&
       resolver.queries.every(query => query.status === 3));
 
-  return { addresses, summary, authoritativeNegative, resolvers };
+  return { addresses, summary, confirmedNxDomain, resolvers };
 }
 
 async function diagnoseTunnelDNS(host) {
@@ -804,7 +804,7 @@ async function waitForPublicHealth(session, timeoutMs = PUBLIC_HEALTH_TIMEOUT_MS
     "health"
   );
 
-  if (lastDohResult?.authoritativeNegative) {
+  if (lastDohResult?.confirmedNxDomain) {
     // Both independent public DoH resolvers returned NXDOMAIN for both A and
     // AAAA. Recreating the tunnel cannot fix an unpublished Cloudflare hostname
     // and only increases the chance of HTTP 429 provisioning rate limits.
