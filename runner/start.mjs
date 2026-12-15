@@ -466,7 +466,7 @@ async function resolveWithTimeout(resolver, operation, timeoutMs, label) {
       new Promise((_, reject) => {
         timer = setTimeout(() => {
           resolver.cancel();
-          const error = new Error(\`\${label} timed out after \${timeoutMs}ms\`);
+          const error = new Error(`${label} timed out after ${timeoutMs}ms`);
           error.code = "ETIMEDOUT";
           reject(error);
         }, timeoutMs);
@@ -500,11 +500,11 @@ async function getTryCloudflareAuthoritativeServers() {
         addressResolver,
         () => addressResolver.resolve4(name),
         10000,
-        \`authoritative nameserver address lookup (\${name})\`
+        `authoritative nameserver address lookup (${name})`
       );
       if (addresses[0]) servers.push({ name, address: addresses[0] });
     } catch (error) {
-      log(\`Could not resolve authoritative nameserver \${name}: \${formatError(error)}\`);
+      log(`Could not resolve authoritative nameserver ${name}: ${formatError(error)}`);
     }
   }
 
@@ -532,7 +532,7 @@ async function queryAuthoritativeHostname(host, server) {
         resolver,
         () => resolver[method](host),
         3500,
-        \`\${server.name} \${type} lookup for \${host}\`
+        `${server.name} ${type} lookup for ${host}`
       );
       return { type, records };
     } catch (error) {
@@ -548,9 +548,9 @@ async function queryAuthoritativeHostname(host, server) {
 }
 
 async function waitForAuthoritativeTunnelDNS(host, timeoutMs = AUTHORITATIVE_DNS_TIMEOUT_MS) {
-  log(\`Waiting for authoritative DNS publication of \${host}\`);
+  log(`Waiting for authoritative DNS publication of ${host}`);
   const servers = await getTryCloudflareAuthoritativeServers();
-  log(\`trycloudflare.com authoritative servers: \${servers.map(server => \`\${server.name} (\${server.address})\`).join(", ")}\`);
+  log(`trycloudflare.com authoritative servers: ${servers.map(server => `${server.name} (${server.address})`).join(", ")}`);
 
   const deadline = Date.now() + timeoutMs;
   let lastStatus = [];
@@ -563,7 +563,7 @@ async function waitForAuthoritativeTunnelDNS(host, timeoutMs = AUTHORITATIVE_DNS
     // accepting a hostname while one authoritative nameserver still answers
     // NXDOMAIN and could seed a negative cache at a recursive resolver.
     if (lastStatus.every(status => status.positive)) {
-      log(\`Authoritative DNS record is visible on all \${servers.length} nameserver(s)\`);
+      log(`Authoritative DNS record is visible on all ${servers.length} nameserver(s)`);
       return;
     }
 
@@ -574,10 +574,10 @@ async function waitForAuthoritativeTunnelDNS(host, timeoutMs = AUTHORITATIVE_DNS
           ? "published"
           : status.transient
             ? "temporarily unavailable"
-            : status.results.map(result => \`\${result.type}:\${result.error || "no record"}\`).join("/");
-        return \`\${status.server.name}=\${detail}\`;
+            : status.results.map(result => `${result.type}:${result.error || "no record"}`).join("/");
+        return `${status.server.name}=${detail}`;
       }).join("; ");
-      log(\`Authoritative DNS is not ready yet: \${summary}\`);
+      log(`Authoritative DNS is not ready yet: ${summary}`);
       lastLogAt = now;
     }
 
@@ -585,7 +585,7 @@ async function waitForAuthoritativeTunnelDNS(host, timeoutMs = AUTHORITATIVE_DNS
   }
 
   throw retryableTunnelError(
-    \`authoritative DNS for \${host} was not published within \${timeoutMs}ms; \${lastStatus.map(status => \`\${status.server.name}:\${status.positive ? "ready" : "missing"}\`).join(", ")}\`,
+    `authoritative DNS for ${host} was not published within ${timeoutMs}ms; ${lastStatus.map(status => `${status.server.name}:${status.positive ? "ready" : "missing"}`).join(", ")}`,
     "dns-authority"
   );
 }
@@ -593,8 +593,8 @@ async function waitForAuthoritativeTunnelDNS(host, timeoutMs = AUTHORITATIVE_DNS
 async function diagnoseTunnelDNS(host) {
   // This diagnostic is deliberately delayed until authoritative DNS confirms
   // publication, so it cannot cache a premature NXDOMAIN for the random host.
-  log(\`DNS diagnostics after authoritative publication: \${host}\`);
-  log(\`System DNS servers: \${dns.getServers().join(", ") || "OS default"}\`);
+  log(`DNS diagnostics after authoritative publication: ${host}`);
+  log(`System DNS servers: ${dns.getServers().join(", ") || "OS default"}`);
 
   let lookupTimer = null;
   try {
@@ -608,9 +608,9 @@ async function diagnoseTunnelDNS(host) {
         }, 5000);
       })
     ]);
-    log(\`DNS OS lookup: \${JSON.stringify(addresses)}\`);
+    log(`DNS OS lookup: ${JSON.stringify(addresses)}`);
   } catch (error) {
-    log(\`DNS OS lookup failed: \${formatError(error)}\`);
+    log(`DNS OS lookup failed: ${formatError(error)}`);
   } finally {
     if (lookupTimer) clearTimeout(lookupTimer);
   }
@@ -623,18 +623,18 @@ async function diagnoseTunnelDNS(host) {
         resolver,
         () => resolver.resolve4(host),
         5000,
-        \`DNS query to \${server}\`
+        `DNS query to ${server}`
       );
-      log(\`DNS \${server} A records: \${records.join(", ")}\`);
+      log(`DNS ${server} A records: ${records.join(", ")}`);
     } catch (error) {
-      log(\`DNS \${server} A lookup failed: \${formatError(error)}\`);
+      log(`DNS ${server} A lookup failed: ${formatError(error)}`);
     }
   }
 
   const name = encodeURIComponent(host);
   await Promise.all([
-    dohLookup("Cloudflare DoH", \`https://cloudflare-dns.com/dns-query?name=\${name}&type=A\`),
-    dohLookup("Google DoH", \`https://dns.google/resolve?name=\${name}&type=A\`)
+    dohLookup("Cloudflare DoH", `https://cloudflare-dns.com/dns-query?name=${name}&type=A`),
+    dohLookup("Google DoH", `https://dns.google/resolve?name=${name}&type=A`)
   ]);
 }
 
