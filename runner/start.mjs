@@ -13,6 +13,8 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import dns from "node:dns";
+import { Resolver } from "node:dns/promises";
 import { fileURLToPath } from "node:url";
 import { buildLinks } from "./links.mjs";
 import { VLESS, VMESS } from "./routes.mjs";
@@ -284,6 +286,38 @@ async function startQuickTunnelWithRetry(extraArgs) {
   throw new Error("Cloudflare Quick Tunnel could not be provisioned after retries");
 }
 
+
+async function diagnoseTunnelDNS(host) {
+  log(`DNS diagnostics for ${host}`);
+  log(`System DNS: ${dns.getServers().join(", ")}`);
+
+  const tests = [
+    [
+      "OS lookup",
+      () => dns.promises.lookup(host, { all: true })
+    ]
+  ];
+
+  for (const server of ["1.1.1.1", "8.8.8.8"]) {
+    const resolver = new Resolver();
+    resolver.setServers([server]);
+
+    tests.push([
+      `${server} A record`,
+      () => resolver.resolve4(host)
+    ]);
+  }
+
+  for (const [name, test] of tests) {
+    try {
+      const result = await test();
+      log(`DNS ${name}: ${JSON.stringify(result)}`);
+    } catch (error) {
+      log(`DNS ${name} FAILED: ${error.code || error.message}`);
+    }
+  }
+}
+
 // A Quick Tunnel is announced before the edge route is live, so the link is
 // only published once the public URL actually answers.
 async function waitForPublicHealth(publicUrl, timeoutMs = 180000) {
@@ -374,6 +408,7 @@ async function run() {
   const publicUrl = await startQuickTunnelWithRetry(extraArgs);
   const host = new URL(publicUrl).hostname;
   log(`tunnel announced: ${publicUrl}`);
+  await diagnoseTunnelDNS(host);
   await waitForPublicHealth(publicUrl);
   log("tunnel is reachable");
 
