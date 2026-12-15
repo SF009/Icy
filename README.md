@@ -79,6 +79,17 @@ XRAY_BIN=/path/to/xray CLOUDFLARED_BIN=/path/to/cloudflared PUBLISH=false npm ru
 
 با `PUBLISH=false` چیزی در گیت منتشر نمی‌شود و لینک‌ها فقط در لاگ چاپ می‌شوند.
 
+## تونل پایدار Cloudflare (پیشنهادی)
+
+Quick Tunnelهای trycloudflare.com موقتی‌اند و Cloudflare برای آن‌ها SLA یا تضمین uptime نمی‌دهد. برای hostname ثابت، یک **Named Tunnel** از نوع remotely-managed در داشبورد Cloudflare بسازید و Public Hostname آن را به سرویس `http://localhost:8080` وصل کنید.
+
+سپس در مخزن GitHub به **Settings → Secrets and variables → Actions** بروید و این دو مقدار را تنظیم کنید:
+
+- Repository secret با نام `CLOUDFLARE_TUNNEL_TOKEN`: توکن همان Named Tunnel.
+- Repository variable با نام `CLOUDFLARE_TUNNEL_URL`: آدرس عمومی ثابت، مانند `https://vpn.example.com`.
+
+پس از تنظیم هر دو مقدار، workflow به‌صورت خودکار Named Tunnel را اجرا و `/healthz` را از بیرون بررسی می‌کند. توکن فقط از طریق متغیر محیطی به `cloudflared` داده می‌شود و در لاگ چاپ نمی‌شود. اگر هیچ‌کدام تنظیم نشوند، workflow از Quick Tunnel استفاده می‌کند؛ در آن حالت، اگر hostname موقت منتشر نشود، حداکثر تا تعداد تلاش‌های تنظیم‌شده با backoff یک hostname تازه امتحان می‌شود. تنظیم‌کردن فقط یکی از دو مقدار، به‌عنوان پیکربندی ناقص رد می‌شود.
+
 ## محدودیت‌ها
 
 - کانفیگ فقط تا پایان زمان workflow زنده است (حداکثر حدود ۶ ساعت).
