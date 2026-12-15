@@ -41,6 +41,13 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Validate runner JavaScript
+        run: |
+          node --check runner/start.mjs
+          node --check runner/relay.mjs
+          node --check runner/links.mjs
+          node --check runner/routes.mjs
+
       - name: Install Xray-core and cloudflared
         shell: bash
         run: |
