@@ -1,6 +1,6 @@
 # کانفیگ رانر (GitHub Runner Config)
 
-پروژه‌ای که یک کانفیگ VPN را روی **رانر گیت‌هاب** اجرا می‌کند و لینک آن را از طریق **Cloudflare Named Tunnel** با hostname ثابت در **GitHub Pages** نشان می‌دهد.
+پروژه‌ای که یک کانفیگ VPN را روی **رانر گیت‌هاب** اجرا می‌کند و لینک آن را در **آدرس دیپلوی مخزن (GitHub Pages)** نشان می‌دهد.
 
 ساختار از پروژهٔ «ترمینال روی رانر» الگو گرفته است: رانر سرویس را بالا می‌آورد، تونل Cloudflare لینک عمومی می‌سازد، و فرانت‌اند استاتیک روی Pages همان لینک را نمایش می‌دهد.
 
@@ -10,7 +10,7 @@
 GitHub Actions runner
   ├─ Xray-core  (VLESS و VMess روی WebSocket، فقط روی 127.0.0.1)
   ├─ relay.mjs  (مسیریابی WebSocket + /healthz + /sub)
-  └─ cloudflared (Named Tunnel → https://vpn.example.com)
+  └─ cloudflared (Quick Tunnel → https://xxxx.trycloudflare.com)
           │
           ▼
   لینک‌ها در شاخهٔ `config` مخزن منتشر می‌شوند (config.json و sub.txt)
@@ -19,7 +19,7 @@ GitHub Actions runner
   صفحهٔ GitHub Pages لینک زنده + QR را نشان می‌دهد
 ```
 
-- هر بار اجرای workflow یک UUID تازه برای Xray می‌سازد؛ hostname تونل ثابت می‌ماند.
+- هر بار اجرای workflow یک UUID تازه و یک آدرس تونل تازه می‌سازد.
 - تا پایان زمان کار، هر `heartbeat_seconds` وضعیت «آنلاین» دوباره منتشر می‌شود.
 - با توقف یا لغو کار، وضعیت «آفلاین» منتشر می‌شود؛ اگر رانر کشته شود، صفحه از روی قدیمی‌شدن ضربان، قطع را تشخیص می‌دهد.
 
@@ -44,16 +44,10 @@ public/config.json    حالت آفلاین پیش‌فرض
 1. یک مخزن **عمومی** بسازید و محتویات این پروژه را در شاخهٔ `main` پوش کنید.
 2. در مخزن به **Settings → Pages** بروید و Source را روی **GitHub Actions** بگذارید.
 3. workflow «Deploy config page to GitHub Pages» با اولین پوش اجرا می‌شود و آدرس دیپلوی ساخته می‌شود.
-4. در Cloudflare از مسیر **Networking → Tunnels** یک **Named Tunnel** بسازید.
-5. در تب **Routes** یک **Published application** اضافه کنید:
-   - Hostname: یک زیردامنه روی دامنه‌ای که به Cloudflare اضافه کرده‌اید؛ مثلاً `vpn.example.com`
-   - Service: `http://127.0.0.1:8080`
-6. در GitHub به **Settings → Secrets and variables → Actions** بروید:
-   - یک Repository secret با نام `CLOUDFLARE_TUNNEL_TOKEN` بسازید و مقدار Tunnel token را در آن قرار دهید.
-   - یک Repository variable با نام `CONFIG_PUBLIC_HOSTNAME` بسازید و مقدار آن را دقیقاً برابر hostname مرحلهٔ قبل بگذارید؛ بدون `https://`.
-7. به تب **Actions** بروید و workflow «Config Runner» را با **Run workflow** اجرا کنید.
+4. به تب **Actions** بروید و workflow «Config Runner» را با **Run workflow** اجرا کنید.
+5. پس از چند ثانیه، لینک‌ها در آدرس دیپلوی ظاهر می‌شوند (صفحه هر ۳۰ ثانیه خودکار بروزرسانی می‌شود).
 
-از این پس لینک عمومی در اجراهای بعدی ثابت می‌ماند. توکن فقط در فایل موقت با مجوز `0600` روی رانر ذخیره می‌شود و در لاگ یا آرگومان command line چاپ نمی‌شود. مجوز `contents: write` برای انتشار وضعیت در شاخهٔ `config` استفاده می‌شود.
+نیازی به تعریف Secret نیست. مجوز `contents: write` در workflow برای انتشار در شاخهٔ `config` استفاده می‌شود.
 
 ### ورودی‌های workflow
 
@@ -88,5 +82,5 @@ XRAY_BIN=/path/to/xray CLOUDFLARED_BIN=/path/to/cloudflared PUBLISH=false npm ru
 ## محدودیت‌ها
 
 - کانفیگ فقط تا پایان زمان workflow زنده است (حداکثر حدود ۶ ساعت).
-- برای اجرای workflow باید یک دامنهٔ فعال در Cloudflare و یک Named Tunnel تنظیم شده باشد؛ Quick Tunnel تصادفی دیگر استفاده نمی‌شود.
+- آدرس Quick Tunnel هر بار عوض می‌شود، پس لینک قبلی بعد از هر اجرا از کار می‌افتد.
 - استفاده از رانرهای گیت‌هاب برای این کار ممکن است خلاف شرایط استفادهٔ گیت‌هاب باشد؛ مسئولیت استفاده با خودتان است.
