@@ -39,10 +39,9 @@ function integerEnv(name, fallback, min, max) {
 const RELAY_PORT = integerEnv("RELAY_PORT", 8080, 1, 65535);
 const HEARTBEAT_SECONDS = integerEnv("HEARTBEAT_SECONDS", 120, 30, 3600);
 const DURATION_MINUTES = integerEnv("DURATION_MINUTES", 330, 1, 350);
-const PUBLIC_HEALTH_TIMEOUT_MS = integerEnv("PUBLIC_HEALTH_TIMEOUT_MS", 120000, 15000, 300000);
-// Cloudflare's own Quick Tunnel component tests allow up to four minutes for
-// a newly allocated trycloudflare.com hostname to become reachable.
-const AUTHORITATIVE_DNS_TIMEOUT_MS = integerEnv("AUTHORITATIVE_DNS_TIMEOUT_MS", 240000, 15000, 600000);
+// Cloudflare's own Quick Tunnel component tests allow up to four minutes
+// for a newly allocated trycloudflare.com hostname to become reachable.
+const PUBLIC_HEALTH_TIMEOUT_MS = integerEnv("PUBLIC_HEALTH_TIMEOUT_MS", 240000, 15000, 600000);
 const MAX_TUNNEL_ATTEMPTS = integerEnv("MAX_TUNNEL_ATTEMPTS", 5, 1, 8);
 const TAG = process.env.CONFIG_TAG || "GH-Runner";
 const PUBLISH = !["false", "0", "no"].includes(String(process.env.PUBLISH || "true").toLowerCase());
@@ -479,119 +478,6 @@ async function resolveWithTimeout(resolver, operation, timeoutMs, label) {
   }
 }
 
-async function getTryCloudflareAuthoritativeServers() {
-  // Resolve only the stable parent zone here. Do not query the newly issued
-  // random hostname through recursive resolvers until its authoritative
-  // records exist; an early NXDOMAIN can be negatively cached.
-  const resolver = new Resolver();
-  resolver.setServers(["1.1.1.1", "8.8.8.8"]);
-
-  const names = await resolveWithTimeout(
-    resolver,
-    () => resolver.resolveNs("trycloudflare.com"),
-    10000,
-    "trycloudflare.com NS lookup"
-  );
-  const servers = [];
-
-  for (const name of names) {
-    const addressResolver = new Resolver();
-    addressResolver.setServers(["1.1.1.1", "8.8.8.8"]);
-    try {
-      const addresses = await resolveWithTimeout(
-        addressResolver,
-        () => addressResolver.resolve4(name),
-        10000,
-        `authoritative nameserver address lookup (${name})`
-      );
-      if (addresses[0]) servers.push({ name, address: addresses[0] });
-    } catch (error) {
-      log(`Could not resolve authoritative nameserver ${name}: ${formatError(error)}`);
-    }
-  }
-
-  if (servers.length === 0) {
-    throw retryableTunnelError(
-      "could not discover IPv4 addresses for trycloudflare.com authoritative nameservers",
-      "dns-authority"
-    );
-  }
-
-  return servers;
-}
-
-async function queryAuthoritativeHostname(host, server) {
-  const checks = [
-    ["A", "resolve4"],
-    ["AAAA", "resolve6"],
-    ["CNAME", "resolveCname"]
-  ];
-  const results = await Promise.all(checks.map(async ([type, method]) => {
-    const resolver = new Resolver();
-    resolver.setServers([server.address]);
-    try {
-      const records = await resolveWithTimeout(
-        resolver,
-        () => resolver[method](host),
-        3500,
-        `${server.name} ${type} lookup for ${host}`
-      );
-      return { type, records };
-    } catch (error) {
-      return { type, error: error.code || error.message };
-    }
-  }));
-
-  const positive = results.some(result => Array.isArray(result.records) && result.records.length > 0);
-  const transient = results.some(result =>
-    ["ETIMEDOUT", "SERVFAIL", "ECONNREFUSED", "EAI_AGAIN"].includes(result.error)
-  );
-  return { server, positive, transient, results };
-}
-
-async function waitForAuthoritativeTunnelDNS(host, timeoutMs = AUTHORITATIVE_DNS_TIMEOUT_MS) {
-  log(`Waiting for authoritative DNS publication of ${host}`);
-  const servers = await getTryCloudflareAuthoritativeServers();
-  log(`trycloudflare.com authoritative servers: ${servers.map(server => `${server.name} (${server.address})`).join(", ")}`);
-
-  const deadline = Date.now() + timeoutMs;
-  let lastStatus = [];
-  let lastLogAt = 0;
-
-  while (Date.now() < deadline) {
-    lastStatus = await Promise.all(servers.map(server => queryAuthoritativeHostname(host, server)));
-
-    // Require every discovered authority to publish the record. This avoids
-    // accepting a hostname while one authoritative nameserver still answers
-    // NXDOMAIN and could seed a negative cache at a recursive resolver.
-    if (lastStatus.every(status => status.positive)) {
-      log(`Authoritative DNS record is visible on all ${servers.length} nameserver(s)`);
-      return;
-    }
-
-    const now = Date.now();
-    if (now - lastLogAt >= 15000) {
-      const summary = lastStatus.map(status => {
-        const detail = status.positive
-          ? "published"
-          : status.transient
-            ? "temporarily unavailable"
-            : status.results.map(result => `${result.type}:${result.error || "no record"}`).join("/");
-        return `${status.server.name}=${detail}`;
-      }).join("; ");
-      log(`Authoritative DNS is not ready yet: ${summary}`);
-      lastLogAt = now;
-    }
-
-    await sleep(5000);
-  }
-
-  throw retryableTunnelError(
-    `authoritative DNS for ${host} was not published within ${timeoutMs}ms; ${lastStatus.map(status => `${status.server.name}:${status.positive ? "ready" : "missing"}`).join(", ")}`,
-    "dns-authority"
-  );
-}
-
 async function diagnoseTunnelDNS(host) {
   // This diagnostic is deliberately delayed until authoritative DNS confirms
   // publication, so it cannot cache a premature NXDOMAIN for the random host.
@@ -704,6 +590,14 @@ async function createQuickTunnelAttempt(extraArgs, attemptNumber) {
 }
 
 async function waitForPublicHealth(session, timeoutMs = PUBLIC_HEALTH_TIMEOUT_MS) {
+  // Match Cloudflare's own Quick Tunnel readiness tests: give DNS a short
+  // initial window, then probe the actual public HTTPS route for up to 4 min.
+  log("Waiting 15s before public health probes for Quick Tunnel DNS startup");
+  await sleep(15000);
+  if (!isRunning(session.child)) {
+    throw retryableTunnelError("cloudflared exited during Quick Tunnel startup delay", "health");
+  }
+
   const deadline = Date.now() + timeoutMs;
   let attempt = 0;
   let lastError = "no response";
@@ -768,9 +662,8 @@ async function establishQuickTunnel(extraArgs) {
     try {
       session = await createQuickTunnelAttempt(extraArgs, attempt);
       log(`tunnel announced: ${session.publicUrl}`);
-      await waitForAuthoritativeTunnelDNS(session.host);
-      await diagnoseTunnelDNS(session.host);
       await waitForPublicHealth(session);
+      await diagnoseTunnelDNS(session.host);
 
       if (!isRunning(session.child)) {
         throw retryableTunnelError("cloudflared exited after the health check", "health");
