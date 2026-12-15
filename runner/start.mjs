@@ -761,7 +761,6 @@ async function waitForPublicHealth(session, timeoutMs = PUBLIC_HEALTH_TIMEOUT_MS
 }
 
 async function establishQuickTunnel(extraArgs) {
-  const backoffMs = [60000, 120000, 240000];
   let lastError = null;
 
   for (let attempt = 1; attempt <= MAX_TUNNEL_ATTEMPTS; attempt++) {
