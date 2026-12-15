@@ -11,6 +11,7 @@ import crypto from "node:crypto";
 import dns from "node:dns";
 import { Resolver } from "node:dns/promises";
 import fs from "node:fs";
+import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -478,6 +479,124 @@ async function resolveWithTimeout(resolver, operation, timeoutMs, label) {
   }
 }
 
+function httpsGetWithPinnedAddress(hostname, address, requestPath, accept = "*/*", timeoutMs = 8000) {
+  const family = net.isIP(address);
+  if (!family) {
+    return Promise.reject(new Error(`invalid IP address for pinned HTTPS request: ${address}`));
+  }
+
+  return new Promise((resolve, reject) => {
+    const request = https.request({
+      protocol: "https:",
+      hostname,
+      port: 443,
+      path: requestPath,
+      method: "GET",
+      headers: { accept },
+      lookup: (_hostname, options, callback) => {
+        if (options?.all) {
+          callback(null, [{ address, family }]);
+        } else {
+          callback(null, address, family);
+        }
+      }
+    }, response => {
+      const chunks = [];
+      let size = 0;
+      response.on("data", chunk => {
+        if (size >= 16384) return;
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const remaining = 16384 - size;
+        chunks.push(buffer.subarray(0, remaining));
+        size += Math.min(buffer.length, remaining);
+      });
+      response.on("end", () => {
+        resolve({
+          statusCode: response.statusCode || 0,
+          body: Buffer.concat(chunks).toString("utf8")
+        });
+      });
+    });
+
+    request.setTimeout(timeoutMs, () => {
+      const error = new Error(`HTTPS request to ${hostname} timed out after ${timeoutMs}ms`);
+      error.code = "ETIMEDOUT";
+      request.destroy(error);
+    });
+    request.on("error", reject);
+    request.end();
+  });
+}
+
+const DOH_RESOLVERS = [
+  { label: "Cloudflare DoH", hostname: "cloudflare-dns.com", address: "1.1.1.1", path: "/dns-query" },
+  { label: "Google DoH", hostname: "dns.google", address: "8.8.8.8", path: "/resolve" }
+];
+
+const DNS_STATUS_NAMES = {
+  0: "NOERROR",
+  1: "FORMERR",
+  2: "SERVFAIL",
+  3: "NXDOMAIN",
+  4: "NOTIMP",
+  5: "REFUSED"
+};
+
+async function queryDohResolver(host, resolver, type) {
+  const requestPath = `${resolver.path}?name=${encodeURIComponent(host)}&type=${type}`;
+  try {
+    // Pin the DoH request to the resolver IP. This avoids depending on the
+    // runner's potentially stale DNS cache even to reach the DNS service.
+    const response = await httpsGetWithPinnedAddress(
+      resolver.hostname,
+      resolver.address,
+      requestPath,
+      "application/dns-json",
+      7000
+    );
+    if (response.statusCode !== 200) {
+      return { type, status: null, statusName: `HTTP ${response.statusCode}`, addresses: [], error: response.body.slice(0, 200) };
+    }
+
+    const data = JSON.parse(response.body);
+    const recordType = type === "A" ? 1 : 28;
+    const addresses = (data.Answer || [])
+      .filter(record => record.type === recordType && net.isIP(String(record.data)) !== 0)
+      .map(record => String(record.data));
+    return {
+      type,
+      status: data.Status,
+      statusName: DNS_STATUS_NAMES[data.Status] || `status=${data.Status}`,
+      addresses
+    };
+  } catch (error) {
+    return { type, status: null, statusName: "ERROR", addresses: [], error: formatError(error) };
+  }
+}
+
+async function resolveTunnelHostViaDoh(host) {
+  const resolvers = await Promise.all(DOH_RESOLVERS.map(async resolver => {
+    const queries = await Promise.all(["A", "AAAA"].map(type => queryDohResolver(host, resolver, type)));
+    return {
+      label: resolver.label,
+      queries,
+      addresses: [...new Set(queries.flatMap(query => query.addresses))]
+    };
+  }));
+
+  const addresses = [...new Set(resolvers.flatMap(resolver => resolver.addresses))];
+  const summary = resolvers.map(resolver =>
+    `${resolver.label}[${resolver.queries.map(query =>
+      `${query.type}=${query.statusName}${query.addresses.length ? `(${query.addresses.join(",")})` : ""}`
+    ).join("/") }]`
+  ).join("; ");
+  const authoritativeNegative = resolvers.length === DOH_RESOLVERS.length &&
+    resolvers.every(resolver => resolver.queries.length === 2 &&
+      resolver.queries.every(query => query.status === 3));
+
+  return { addresses, summary, authoritativeNegative, resolvers };
+}
+
 async function diagnoseTunnelDNS(host) {
   // This diagnostic is deliberately delayed until authoritative DNS confirms
   // publication, so it cannot cache a premature NXDOMAIN for the random host.
@@ -602,6 +721,8 @@ async function waitForPublicHealth(session, timeoutMs = PUBLIC_HEALTH_TIMEOUT_MS
   let attempt = 0;
   let lastError = "no response";
   let lastLogAt = 0;
+  let lastDohAt = 0;
+  let lastDohResult = null;
 
   while (Date.now() < deadline) {
     if (!isRunning(session.child)) {
@@ -631,6 +752,34 @@ async function waitForPublicHealth(session, timeoutMs = PUBLIC_HEALTH_TIMEOUT_MS
       lastError = formatError(error);
       const code = errorCode(error);
 
+      if (DNS_ERROR_CODES.has(code) && Date.now() - lastDohAt >= 15000) {
+        lastDohAt = Date.now();
+        lastDohResult = await resolveTunnelHostViaDoh(session.host);
+
+        if (lastDohResult.addresses.length > 0) {
+          for (const address of lastDohResult.addresses) {
+            try {
+              const pinnedResponse = await httpsGetWithPinnedAddress(
+                session.host,
+                address,
+                "/healthz",
+                "*/*",
+                8000
+              );
+              if (pinnedResponse.statusCode >= 200 && pinnedResponse.statusCode < 300) {
+                log(`Public health check passed via DoH-resolved address ${address} (HTTP ${pinnedResponse.statusCode})`);
+                return;
+              }
+              lastError = `system DNS ${code}; DoH resolved ${address}, but HTTPS returned HTTP ${pinnedResponse.statusCode}`;
+            } catch (probeError) {
+              lastError = `system DNS ${code}; DoH resolved ${address}, but pinned HTTPS failed: ${formatError(probeError)}`;
+            }
+          }
+        } else {
+          lastError = `${lastError}; DNS-over-HTTPS: ${lastDohResult.summary}`;
+        }
+      }
+
       if (!isRetryableFetchError(error) && !DNS_ERROR_CODES.has(code) && error?.retryable !== true) {
         const permanent = new Error(`public health check failed: ${lastError}`, { cause: error });
         permanent.retryable = false;
@@ -642,6 +791,7 @@ async function waitForPublicHealth(session, timeoutMs = PUBLIC_HEALTH_TIMEOUT_MS
     const now = Date.now();
     if (now - lastLogAt >= 15000) {
       log(`Public health attempt ${attempt} not ready: ${lastError}`);
+      if (lastDohResult) log(`DNS-over-HTTPS diagnostics: ${lastDohResult.summary}`);
       lastLogAt = now;
     }
     await sleep(3000);
@@ -651,6 +801,16 @@ async function waitForPublicHealth(session, timeoutMs = PUBLIC_HEALTH_TIMEOUT_MS
     `${session.publicUrl} did not become reachable within ${timeoutMs}ms; last error: ${lastError}`,
     "health"
   );
+
+  if (lastDohResult?.authoritativeNegative) {
+    // Both independent public DoH resolvers returned NXDOMAIN for both A and
+    // AAAA. Recreating the tunnel cannot fix an unpublished Cloudflare hostname
+    // and only increases the chance of HTTP 429 provisioning rate limits.
+    timeoutError.retryable = false;
+    timeoutError.stage = "dns-publication";
+    timeoutError.message += "; Cloudflare and Google DoH both returned NXDOMAIN for A and AAAA; stopping to avoid provisioning more Quick Tunnels";
+  }
+
   throw timeoutError;
 }
 
