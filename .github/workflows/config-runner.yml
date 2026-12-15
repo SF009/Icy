@@ -48,6 +48,16 @@ jobs:
           node --check runner/links.mjs
           node --check runner/routes.mjs
 
+      - name: Validate Cloudflare Named Tunnel configuration
+        shell: bash
+        env:
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          CONFIG_PUBLIC_HOSTNAME: ${{ vars.CONFIG_PUBLIC_HOSTNAME }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_TUNNEL_TOKEN" || { echo "::error::Add the CLOUDFLARE_TUNNEL_TOKEN repository secret."; exit 1; }
+          test -n "$CONFIG_PUBLIC_HOSTNAME" || { echo "::error::Add the CONFIG_PUBLIC_HOSTNAME repository variable."; exit 1; }
+
       - name: Install Xray-core and cloudflared
         shell: bash
         run: |
