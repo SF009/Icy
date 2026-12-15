@@ -286,18 +286,45 @@ async function startQuickTunnelWithRetry(extraArgs) {
 
 // A Quick Tunnel is announced before the edge route is live, so the link is
 // only published once the public URL actually answers.
-async function waitForPublicHealth(publicUrl, timeoutMs = 90000) {
+async function waitForPublicHealth(publicUrl, timeoutMs = 180000) {
   const deadline = Date.now() + timeoutMs;
+  let attempt = 0;
+  let lastError = "No response";
+
   while (Date.now() < deadline) {
+    attempt++;
+
     try {
-      const response = await fetch(`${publicUrl}/healthz`);
-      if (response.ok) return;
-    } catch { /* edge route not live yet */ }
+      const response = await fetch(`${publicUrl}/healthz`, {
+        signal: AbortSignal.timeout(8000)
+      });
+
+      if (response.ok) {
+        log(`Public health check passed (HTTP ${response.status})`);
+        return;
+      }
+
+      const body = (await response.text()).slice(0, 300);
+
+      lastError = `HTTP ${response.status}: ${body}`;
+
+    } catch (error) {
+      lastError = `${error.name}: ${error.message}`;
+
+      if (error.cause?.code) {
+        lastError += ` (${error.cause.code})`;
+      }
+    }
+
+    log(`Health check ${attempt} failed: ${lastError}`);
+
     await sleep(3000);
   }
-  throw new Error(`${publicUrl} did not become reachable`);
-}
 
+  throw new Error(
+    `${publicUrl} did not become reachable. Last error: ${lastError}`
+  );
+}
 // ---------------------------------------------------------------------- main
 
 let shuttingDown = false;
