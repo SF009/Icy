@@ -1,5 +1,5 @@
-// Runner orchestrator: starts Xray + the relay + a Cloudflare Quick Tunnel,
-// verifies the public endpoint, then publishes subscription data to `config`.
+// Runner orchestrator: starts Xray + the relay + a Cloudflare Named Tunnel,
+// verifies the fixed public hostname, then publishes subscription data to `config`.
 //
 //   node runner/start.mjs            start everything and heartbeat until stopped
 //   node runner/start.mjs --offline  mark this run's published config offline
@@ -40,10 +40,8 @@ function integerEnv(name, fallback, min, max) {
 const RELAY_PORT = integerEnv("RELAY_PORT", 8080, 1, 65535);
 const HEARTBEAT_SECONDS = integerEnv("HEARTBEAT_SECONDS", 120, 30, 3600);
 const DURATION_MINUTES = integerEnv("DURATION_MINUTES", 330, 1, 350);
-// Cloudflare's own Quick Tunnel component tests allow up to four minutes
-// for a newly allocated trycloudflare.com hostname to become reachable.
-const PUBLIC_HEALTH_TIMEOUT_MS = integerEnv("PUBLIC_HEALTH_TIMEOUT_MS", 240000, 15000, 600000);
-const MAX_TUNNEL_ATTEMPTS = integerEnv("MAX_TUNNEL_ATTEMPTS", 5, 1, 8);
+// The hostname is pre-provisioned for a Named Tunnel; allow time for edge routing.
+const PUBLIC_HEALTH_TIMEOUT_MS = integerEnv("PUBLIC_HEALTH_TIMEOUT_MS", 180000, 15000, 600000);
 const TAG = process.env.CONFIG_TAG || "GH-Runner";
 const PUBLISH = !["false", "0", "no"].includes(String(process.env.PUBLISH || "true").toLowerCase());
 const BRANCH = process.env.CONFIG_BRANCH || "config";
@@ -331,48 +329,6 @@ async function waitForHealth(timeoutMs = 30000) {
   throw new Error(`relay health check timed out: ${lastError}`);
 }
 
-function readTunnelUrl() {
-  try {
-    const logText = fs.readFileSync(LOG_FILE, "utf8");
-    return logText.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i)?.[0] ?? null;
-  } catch {
-    return null;
-  }
-}
-
-async function waitForTunnelUrl(timeoutMs = 120000, child = null) {
-  const deadline = Date.now() + timeoutMs;
-  let closed = null;
-  const onClose = (code, signal) => { closed = { code, signal }; };
-
-  if (child) {
-    if (!isRunning(child)) {
-      closed = { code: child.exitCode, signal: child.signalCode };
-    } else {
-      child.once("close", onClose);
-    }
-  }
-
-  try {
-    while (Date.now() < deadline) {
-      const url = readTunnelUrl();
-      if (url) return url;
-      if (closed) {
-        let output = "";
-        try { output = fs.readFileSync(LOG_FILE, "utf8"); } catch {}
-        throw new Error(
-          `cloudflared closed before publishing a Quick Tunnel URL ` +
-          `(code=${closed.code} signal=${closed.signal}).\n${output.slice(-6000)}`
-        );
-      }
-      await sleep(500);
-    }
-    throw new Error(`cloudflared did not print a Quick Tunnel URL within ${timeoutMs}ms`);
-  } finally {
-    if (child) child.off("close", onClose);
-  }
-}
-
 async function waitForTunnelConnection(child, timeoutMs = 60000) {
   const deadline = Date.now() + timeoutMs;
   let closed = null;
@@ -655,68 +611,12 @@ function retryableTunnelError(message, stage, cause = null) {
   return error;
 }
 
-async function createQuickTunnelAttempt(extraArgs, attemptNumber) {
-  fs.writeFileSync(LOG_FILE, "");
-  log(`starting Cloudflare Quick Tunnel (attempt ${attemptNumber}/${MAX_TUNNEL_ATTEMPTS})`);
-
-  // While the tunnel is being validated, its exit is handled by this attempt's
-  // retry loop. Only an already validated tunnel is fatal if it later exits.
-  const lifecycle = { active: false };
-  const commandArgs = [
-    "tunnel", "--no-autoupdate", "--url",
-    `http://127.0.0.1:${RELAY_PORT}`,
-    ...extraArgs
-  ];
-  const child = start("cloudflared", CLOUDFLARED_BIN, commandArgs, {
-    fatalOnExit: () => lifecycle.active
-  });
-
-  try {
-    const publicUrl = await waitForTunnelUrl(120000, child);
-    await waitForTunnelConnection(child, 60000);
-    if (!isRunning(child)) {
-      throw new Error(`cloudflared exited immediately after announcing ${publicUrl}`);
-    }
-    const parsed = new URL(publicUrl);
-    if (parsed.protocol !== "https:" || !parsed.hostname.endsWith(".trycloudflare.com")) {
-      throw new Error(`cloudflared returned an unexpected Quick Tunnel URL: ${publicUrl}`);
-    }
-
-    log(`Quick Tunnel URL obtained on attempt ${attemptNumber}/${MAX_TUNNEL_ATTEMPTS}`);
-    return {
-      publicUrl,
-      host: parsed.hostname,
-      child,
-      activate() { lifecycle.active = true; },
-      deactivate() { lifecycle.active = false; }
-    };
-  } catch (error) {
-    lifecycle.active = false;
-    let output = "";
-    try { output = fs.readFileSync(LOG_FILE, "utf8"); } catch {}
-    await stopChild(child);
-
-    const diagnostic = `${error.message}\n${output}`;
-    const permanent = /unknown flag|flag provided but not defined|unknown command|permission denied|executable file not found|no such file or directory/i.test(diagnostic);
-    const retryable = !permanent;
-    const wrapped = new Error(
-      `Cloudflare Quick Tunnel creation failed${/\b429\b|Tunnelstore request failed|rate.?limit/i.test(diagnostic) ? " (HTTP 429 rate limited)" : ""}.\n` +
-      diagnostic.slice(-8000),
-      { cause: error }
-    );
-    wrapped.retryable = retryable;
-    wrapped.stage = "provision";
-    throw wrapped;
-  }
-}
-
 async function waitForPublicHealth(session, timeoutMs = PUBLIC_HEALTH_TIMEOUT_MS) {
-  // Match Cloudflare's own Quick Tunnel readiness tests: give DNS a short
-  // initial window, then probe the actual public HTTPS route for up to 4 min.
-  log("Waiting 15s before public health probes for Quick Tunnel DNS startup");
-  await sleep(15000);
+  // DNS is pre-provisioned for a Named Tunnel. Allow edge routing to settle.
+  log("Waiting 5s before public health probes for the Named Tunnel");
+  await sleep(5000);
   if (!isRunning(session.child)) {
-    throw retryableTunnelError("cloudflared exited during Quick Tunnel startup delay", "health");
+    throw retryableTunnelError("cloudflared exited during Named Tunnel startup delay", "health");
   }
 
   const deadline = Date.now() + timeoutMs;
@@ -728,7 +628,7 @@ async function waitForPublicHealth(session, timeoutMs = PUBLIC_HEALTH_TIMEOUT_MS
 
   while (Date.now() < deadline) {
     if (!isRunning(session.child)) {
-      throw retryableTunnelError("cloudflared exited while public health was being checked", "health");
+      throw retryableTunnelError("cloudflared exited while Named Tunnel health was being checked", "health");
     }
 
     attempt++;
@@ -746,9 +646,7 @@ async function waitForPublicHealth(session, timeoutMs = PUBLIC_HEALTH_TIMEOUT_MS
       const body = (await response.text()).slice(0, 500).replace(/\s+/g, " ");
       lastError = `HTTP ${response.status}${body ? `: ${body}` : ""}`;
 
-      // During Quick Tunnel startup, even an edge 4xx can be a transient
-      // route/hostname state. Keep polling this hostname for a bounded window;
-      // if it never returns 200, the outer loop retires it and provisions a new one.
+      // Retry transient edge or origin responses against this same hostname.
     } catch (error) {
       if (error?.retryable === false) throw error;
       lastError = formatError(error);
@@ -805,67 +703,60 @@ async function waitForPublicHealth(session, timeoutMs = PUBLIC_HEALTH_TIMEOUT_MS
   );
 
   if (lastDohResult && lastDohResult.addresses.length === 0) {
-    // If both independent DoH services report NXDOMAIN, the hostname is not
-    // published. If neither can return an address for another reason, creating
-    // more Quick Tunnels still cannot be validated and risks HTTP 429 limits.
+    // A configured hostname missing from public DNS must be fixed in the zone;
+    // do not silently switch to another ephemeral hostname.
     timeoutError.retryable = false;
     timeoutError.stage = lastDohResult.confirmedNxDomain ? "dns-publication" : "dns-diagnostics";
     timeoutError.message += lastDohResult.confirmedNxDomain
-      ? "; Cloudflare and Google DoH both returned NXDOMAIN for A and AAAA; stopping to avoid provisioning more Quick Tunnels"
-      : `; neither Cloudflare nor Google DoH returned a usable IP address (${lastDohResult.summary}); stopping to avoid provisioning more Quick Tunnels`;
+      ? "; Cloudflare and Google DoH both returned NXDOMAIN for A and AAAA; verify the configured DNS route in Cloudflare"
+      : `; neither Cloudflare nor Google DoH returned a usable IP address (${lastDohResult.summary}); verify public DNS and network access`;
   }
 
   throw timeoutError;
 }
 
-async function establishQuickTunnel(extraArgs) {
-  let lastError = null;
+function requireNamedTunnelConfig() {
+  const token = process.env.CLOUDFLARE_TUNNEL_TOKEN?.trim();
+  const rawHostname = process.env.CONFIG_PUBLIC_HOSTNAME?.trim();
+  if (!token) throw new Error("Missing GitHub Actions secret CLOUDFLARE_TUNNEL_TOKEN. Create a Cloudflare Named Tunnel and add its token as a repository Actions secret.");
+  if (!rawHostname) throw new Error("Missing GitHub Actions repository variable CONFIG_PUBLIC_HOSTNAME. Set it to the public hostname configured on your Cloudflare Tunnel.");
+  const hostname = rawHostname.toLowerCase().replace(/\.$/, "");
+  const labels = hostname.split(".");
+  const invalid = hostname.length > 253 || net.isIP(hostname) !== 0 || labels.length < 2 ||
+    labels.some(label => label.length < 1 || label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label));
+  if (invalid) throw new Error(`CONFIG_PUBLIC_HOSTNAME is not a valid DNS hostname: ${rawHostname}`);
+  if (hostname.endsWith(".trycloudflare.com")) throw new Error("CONFIG_PUBLIC_HOSTNAME must be on a domain you manage in Cloudflare, not a Quick Tunnel hostname.");
+  return { token, hostname };
+}
 
-  for (let attempt = 1; attempt <= MAX_TUNNEL_ATTEMPTS; attempt++) {
-    let session = null;
-    try {
-      session = await createQuickTunnelAttempt(extraArgs, attempt);
-      log(`tunnel announced: ${session.publicUrl}`);
-      await waitForPublicHealth(session);
-      await diagnoseTunnelDNS(session.host);
+async function establishNamedTunnel(extraArgs, config) {
+  fs.writeFileSync(LOG_FILE, "");
+  const tokenFile = path.join(RUNTIME, "cloudflared-token");
+  fs.writeFileSync(tokenFile, `${config.token}\n`, { mode: 0o600 });
+  fs.chmodSync(tokenFile, 0o600);
+  log(`starting Cloudflare Named Tunnel for ${config.hostname}`);
 
-      if (!isRunning(session.child)) {
-        throw retryableTunnelError("cloudflared exited after the health check", "health");
-      }
+  const lifecycle = { active: false };
+  const child = start("cloudflared", CLOUDFLARED_BIN, [
+    "tunnel", "--no-autoupdate", ...extraArgs, "run", "--token-file", tokenFile
+  ], { fatalOnExit: () => lifecycle.active });
 
-      session.activate();
-      log("tunnel is reachable");
-      return session;
-    } catch (error) {
-      lastError = error;
-      if (session) {
-        session.deactivate();
-        await stopChild(session.child);
-      }
-
-      if (error.retryable === false || attempt === MAX_TUNNEL_ATTEMPTS) {
-        throw new Error(
-          `Cloudflare tunnel could not be made reachable after ${attempt} attempt(s). ` +
-          `Last stage: ${error.stage || "unknown"}. ${error.message}`
-        );
-      }
-
-      const rateLimited = /HTTP 429|rate.?limit/i.test(error.message);
-      const baseDelay = rateLimited ? 10000 : 60000;
-      const maxDelay = rateLimited ? 60000 : 240000;
-      const backoffCeiling = Math.min(maxDelay, baseDelay * 2 ** (attempt - 1));
-      // Match Cloudflare's own Quick Tunnel test strategy: exponential backoff
-      // with jitter for provisioning rate limits, rather than rapid retries.
-      const delay = Math.round(backoffCeiling * (0.5 + Math.random() * 0.5));
-      log(
-        `Tunnel attempt ${attempt}/${MAX_TUNNEL_ATTEMPTS} failed during ${error.stage || "startup"}: ` +
-        `${error.message.slice(0, 700)}. Recreating tunnel in ${Math.round(delay / 1000)}s.`
-      );
-      await sleep(delay);
-    }
+  try {
+    await waitForTunnelConnection(child, 90000);
+    if (!isRunning(child)) throw new Error("cloudflared exited immediately after registering the Named Tunnel");
+    log(`Named Tunnel connector registered for ${config.hostname}`);
+    return {
+      publicUrl: `https://${config.hostname}`,
+      host: config.hostname,
+      child,
+      activate() { lifecycle.active = true; },
+      deactivate() { lifecycle.active = false; }
+    };
+  } catch (error) {
+    lifecycle.active = false;
+    await stopChild(child);
+    throw new Error("Cloudflare Named Tunnel did not register. Check CLOUDFLARE_TUNNEL_TOKEN, tunnel status, and outbound connectivity to Cloudflare port 7844.", { cause: error });
   }
-
-  throw new Error(`Cloudflare tunnel startup failed: ${lastError?.message || "unknown error"}`);
 }
 
 // ---------------------------------------------------------------------- main
@@ -900,6 +791,7 @@ async function shutdown(reason, code = 0) {
 }
 
 async function run() {
+  const tunnelConfig = requireNamedTunnelConfig();
   fs.rmSync(RUNTIME, { recursive: true, force: true });
   fs.mkdirSync(RUNTIME, { recursive: true });
 
@@ -925,9 +817,21 @@ async function run() {
   await waitForHealth();
   if (!isRunning(relay)) throw new Error("relay exited before its health endpoint became ready");
 
-  log("starting Cloudflare Quick Tunnel with provisioning and public-health retries");
+  log("starting Cloudflare Named Tunnel with a fixed public hostname");
   const extraArgs = (process.env.CLOUDFLARED_EXTRA_ARGS || "").split(/\s+/).filter(Boolean);
-  const tunnel = await establishQuickTunnel(extraArgs);
+  const tunnel = await establishNamedTunnel(extraArgs, tunnelConfig);
+  try {
+    log(`tunnel announced: ${tunnel.publicUrl}`);
+    await waitForPublicHealth(tunnel);
+    await diagnoseTunnelDNS(tunnel.host);
+    if (!isRunning(tunnel.child)) throw retryableTunnelError("cloudflared exited after the Named Tunnel health check", "health");
+    tunnel.activate();
+    log("named tunnel is reachable");
+  } catch (error) {
+    tunnel.deactivate();
+    await stopChild(tunnel.child);
+    throw error;
+  }
   const { host, publicUrl } = tunnel;
 
   const { links, subscription } = buildLinks({
