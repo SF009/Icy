@@ -803,7 +803,7 @@ async function waitForPublicHealth(session, timeoutMs = PUBLIC_HEALTH_TIMEOUT_MS
   log("Waiting 15s before public health probes for tunnel hostname startup");
   await sleep(15000);
   if (!isRunning(session.child)) {
-    throw retryableTunnelError("cloudflared exited during Quick Tunnel startup delay", "health");
+    throw retryableTunnelError("cloudflared exited during tunnel startup delay", "health");
   }
 
   const deadline = Date.now() + timeoutMs;
@@ -833,9 +833,9 @@ async function waitForPublicHealth(session, timeoutMs = PUBLIC_HEALTH_TIMEOUT_MS
       const body = (await response.text()).slice(0, 500).replace(/\s+/g, " ");
       lastError = `HTTP ${response.status}${body ? `: ${body}` : ""}`;
 
-      // During Quick Tunnel startup, even an edge 4xx can be a transient
-      // route/hostname state. Keep polling this hostname for a bounded window;
-      // if it never returns 200, the outer loop retires it and provisions a new one.
+      // During startup, an edge 4xx can reflect a transient route/hostname state.
+      // Keep polling for a bounded window; the outer loop then restarts the Named
+      // Tunnel connector or retires and replaces the temporary Quick Tunnel.
     } catch (error) {
       if (error?.retryable === false) throw error;
       lastError = formatError(error);
@@ -1021,7 +1021,7 @@ async function run() {
   await waitForHealth();
   if (!isRunning(relay)) throw new Error("relay exited before its health endpoint became ready");
 
-  log("starting Cloudflare Quick Tunnel with provisioning and public-health retries");
+  log("starting Cloudflare Tunnel with connection and public-health retries");
   const extraArgs = (process.env.CLOUDFLARED_EXTRA_ARGS || "").split(/\s+/).filter(Boolean);
   const tunnel = await establishTunnel(extraArgs);
   const { host, publicUrl } = tunnel;
