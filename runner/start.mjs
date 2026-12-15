@@ -1,20 +1,19 @@
 // Runner orchestrator: starts Xray + the relay + a Cloudflare Quick Tunnel,
-// then publishes the resulting share links to the `config` branch so the
-// GitHub Pages site (the repo's deploy address) always shows the live link.
+// verifies the public endpoint, then publishes subscription data to `config`.
 //
-//   node runner/start.mjs            start everything, heartbeat until killed
-//   node runner/start.mjs --offline  mark the published config as offline
+//   node runner/start.mjs            start everything and heartbeat until stopped
+//   node runner/start.mjs --offline  mark this run's published config offline
 //
-// No npm dependencies: Node built-ins only.
+// Node.js built-ins only; `ws` is used by runner/relay.mjs.
 
 import { spawn, execFileSync } from "node:child_process";
 import crypto from "node:crypto";
+import dns from "node:dns";
+import { Resolver } from "node:dns/promises";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import dns from "node:dns";
-import { Resolver } from "node:dns/promises";
 import { fileURLToPath } from "node:url";
 import { buildLinks } from "./links.mjs";
 import { VLESS, VMESS } from "./routes.mjs";
@@ -22,22 +21,50 @@ import { VLESS, VMESS } from "./routes.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const RUNTIME = path.join(process.env.RUNNER_TEMP || os.tmpdir(), "config-runner");
 const LINKS_FILE = path.join(RUNTIME, "links.json");
+const LOG_FILE = path.join(RUNTIME, "cloudflared.log");
 
 const XRAY_BIN = process.env.XRAY_BIN || "xray";
 const CLOUDFLARED_BIN = process.env.CLOUDFLARED_BIN || "cloudflared";
-const RELAY_PORT = Number(process.env.RELAY_PORT || 8080);
+
+function integerEnv(name, fallback, min, max) {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}; received ${raw}`);
+  }
+  return value;
+}
+
+const RELAY_PORT = integerEnv("RELAY_PORT", 8080, 1, 65535);
+const HEARTBEAT_SECONDS = integerEnv("HEARTBEAT_SECONDS", 120, 30, 3600);
+const DURATION_MINUTES = integerEnv("DURATION_MINUTES", 330, 1, 350);
+const PUBLIC_HEALTH_TIMEOUT_MS = integerEnv("PUBLIC_HEALTH_TIMEOUT_MS", 120000, 15000, 300000);
+const MAX_TUNNEL_ATTEMPTS = integerEnv("MAX_TUNNEL_ATTEMPTS", 4, 1, 8);
 const TAG = process.env.CONFIG_TAG || "GH-Runner";
-const HEARTBEAT_SECONDS = Math.max(30, Number(process.env.HEARTBEAT_SECONDS || 120));
-const DURATION_MINUTES = Number(process.env.DURATION_MINUTES || 330);
-const PUBLISH = (process.env.PUBLISH ?? "true") !== "false";
+const PUBLISH = !["false", "0", "no"].includes(String(process.env.PUBLISH || "true").toLowerCase());
 const BRANCH = process.env.CONFIG_BRANCH || "config";
-const BOT = ["-c", "user.name=github-actions[bot]", "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com"];
+const RUN_ID = process.env.GITHUB_RUN_ID || null;
+const BOT = [
+  "-c", "user.name=github-actions[bot]",
+  "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com"
+];
 
 const log = message => console.log(`[runner] ${message}`);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const children = [];
+
+let shuttingDown = false;
+let shutdownPromise = null;
+let state = null;
+let heartbeatTimer = null;
 
 function git(args, cwd = ROOT) {
-  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"]
+  }).trim();
 }
 
 function tryGit(args, cwd = ROOT) {
@@ -48,126 +75,232 @@ function tryGit(args, cwd = ROOT) {
   }
 }
 
-// The temporary publisher repositories must use the same object format as
-// the checked-out repository (which matches origin). GitHub rejects pushes
-// between SHA-1 and SHA-256 repositories.
 const GIT_OBJECT_FORMAT = git(["rev-parse", "--show-object-format"]);
 if (!["sha1", "sha256"].includes(GIT_OBJECT_FORMAT)) {
   throw new Error(`unsupported Git object format: ${GIT_OBJECT_FORMAT}`);
 }
 
-// ---------------------------------------------------------------- publishing
-
-/**
- * Publishes `state` as a single-commit orphan branch. A fresh repository is
- * used so the branch never accumulates history, and the credentials that
- * actions/checkout configured for this workspace are reused for the push.
- */
-function publish(state, message) {
-  if (!PUBLISH) {
-    log("PUBLISH=false, skipping git publish");
-    return;
+class SupersededRunError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "SupersededRunError";
   }
-
-  const dir = path.join(RUNTIME, "publish");
-  const remote = tryGit(["config", "--get", "remote.origin.url"]);
-  if (!remote) throw new Error("no origin remote: run this inside a checkout");
-
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.mkdirSync(dir, { recursive: true });
-  git(["init", `--object-format=${GIT_OBJECT_FORMAT}`, "-q", "-b", "publish", dir], ROOT);
-  git(["remote", "add", "origin", remote], dir);
-  const extraHeaders = tryGit(["config", "--get-all", "http.https://github.com/.extraheader"]);
-  for (const header of (extraHeaders || "").split("\n").filter(Boolean)) {
-    git(["config", "--add", "http.https://github.com/.extraheader", header], dir);
-  }
-
-  fs.writeFileSync(path.join(dir, "config.json"), `${JSON.stringify(state, null, 2)}\n`);
-  fs.writeFileSync(path.join(dir, "sub.txt"), `${state.subscription}\n`);
-  git(["add", "--", "config.json", "sub.txt"], dir);
-  git([...BOT, "commit", "-q", "-m", message], dir);
-  git(["push", "--force", "--quiet", "origin", `HEAD:refs/heads/${BRANCH}`], dir);
-  log(`published ${state.status} state to origin/${BRANCH}`);
 }
 
-/** Marks the currently published config as offline without losing its links. */
-function publishOffline() {
-  if (!PUBLISH) return;
-  const dir = path.join(RUNTIME, "offline");
+function compareRunIds(a, b) {
+  const left = String(a ?? "");
+  const right = String(b ?? "");
+  if (!/^\d+$/.test(left) || !/^\d+$/.test(right)) return 0;
+  const x = BigInt(left);
+  const y = BigInt(right);
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+function makePublisherRepo(name) {
+  const dir = path.join(RUNTIME, name);
   const remote = tryGit(["config", "--get", "remote.origin.url"]);
-  if (!remote) return;
+  if (!remote) throw new Error("no origin remote: run this inside a Git checkout");
 
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
-  git(["init", `--object-format=${GIT_OBJECT_FORMAT}`, "-q", "-b", "publish", dir], ROOT);
+  git(["init", `--object-format=${GIT_OBJECT_FORMAT}`, "-q", "-b", "publish", dir]);
   git(["remote", "add", "origin", remote], dir);
+
   const extraHeaders = tryGit(["config", "--get-all", "http.https://github.com/.extraheader"]);
   for (const header of (extraHeaders || "").split("\n").filter(Boolean)) {
     git(["config", "--add", "http.https://github.com/.extraheader", header], dir);
   }
 
-  if (tryGit(["fetch", "--depth=1", "origin", BRANCH], dir) === null) {
-    log(`origin/${BRANCH} does not exist yet, nothing to mark offline`);
+  return dir;
+}
+
+function fetchPublishedState(dir) {
+  const listing = git(["ls-remote", "--heads", "origin", `refs/heads/${BRANCH}`], dir);
+  if (!listing) return { expectedSha: null, remoteState: null };
+
+  git(["fetch", "--depth=1", "origin", `refs/heads/${BRANCH}`], dir);
+  const expectedSha = git(["rev-parse", "FETCH_HEAD"], dir);
+  const raw = tryGit(["show", "FETCH_HEAD:config.json"], dir);
+  let remoteState = null;
+  if (raw) {
+    try {
+      remoteState = JSON.parse(raw);
+    } catch (error) {
+      throw new Error(`published config.json is invalid JSON: ${error.message}`);
+    }
+  }
+  return { expectedSha, remoteState };
+}
+
+function assertNotSuperseded(incomingState, remoteState) {
+  const incomingRunId = incomingState?.run?.runId ?? RUN_ID;
+  const remoteRunId = remoteState?.run?.runId;
+  if (!incomingRunId || !remoteRunId || String(incomingRunId) === String(remoteRunId)) return;
+
+  if (incomingState.status === "offline") {
+    throw new SupersededRunError(
+      `not marking config offline: branch belongs to run ${remoteRunId}, current run is ${incomingRunId}`
+    );
+  }
+
+  if (compareRunIds(incomingRunId, remoteRunId) < 0) {
+    throw new SupersededRunError(
+      `run ${incomingRunId} is older than published run ${remoteRunId}; refusing stale publish`
+    );
+  }
+}
+
+function pushWithLease(dir, expectedSha) {
+  // Refuse to overwrite a branch that changed after our fetch. This prevents
+  // a cancelled/older runner from replacing a newer run's publication.
+  const lease = expectedSha
+    ? `--force-with-lease=refs/heads/${BRANCH}:${expectedSha}`
+    : `--force-with-lease=refs/heads/${BRANCH}:`;
+  git(["push", lease, "--quiet", "origin", `HEAD:refs/heads/${BRANCH}`], dir);
+}
+
+function commitPublishedFiles(dir, publishedState, message) {
+  fs.writeFileSync(path.join(dir, "config.json"), `${JSON.stringify(publishedState, null, 2)}\n`);
+  if (typeof publishedState.subscription === "string") {
+    fs.writeFileSync(path.join(dir, "sub.txt"), `${publishedState.subscription}\n`);
+  }
+  git(["add", "--", "config.json", "sub.txt"], dir);
+  git([...BOT, "commit", "-q", "-m", message], dir);
+}
+
+function publish(publishedState, message) {
+  if (!PUBLISH) {
+    log("PUBLISH=false, skipping Git publish");
+    return false;
+  }
+
+  const dir = makePublisherRepo("publish");
+  const { expectedSha, remoteState } = fetchPublishedState(dir);
+  assertNotSuperseded(publishedState, remoteState);
+  commitPublishedFiles(dir, publishedState, message);
+  pushWithLease(dir, expectedSha);
+  log(`published ${publishedState.status} state to origin/${BRANCH}`);
+  return true;
+}
+
+/**
+ * The workflow's always() cleanup runs even for cancelled jobs. Only the run
+ * that currently owns config.json may mark it offline; this prevents an older
+ * cancelled job from taking a newer job's live config offline.
+ */
+function publishOffline() {
+  if (!PUBLISH) {
+    log("PUBLISH=false, skipping offline publish");
     return;
   }
-  git(["checkout", "-q", "FETCH_HEAD"], dir);
 
-  const file = path.join(dir, "config.json");
-  if (!fs.existsSync(file)) return;
-  const state = { ...JSON.parse(fs.readFileSync(file, "utf8")), status: "offline", updatedAt: new Date().toISOString() };
-  fs.writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
-  git(["add", "--", "config.json"], dir);
-  git([...BOT, "commit", "-q", "-m", "runner stopped: mark config offline"], dir);
-  git(["push", "--quiet", "origin", `HEAD:refs/heads/${BRANCH}`], dir);
+  const dir = makePublisherRepo("offline");
+  const { expectedSha, remoteState } = fetchPublishedState(dir);
+  if (!remoteState) {
+    log(`origin/${BRANCH} has no published config; nothing to mark offline`);
+    return;
+  }
+
+  if (RUN_ID && String(remoteState?.run?.runId ?? "") !== String(RUN_ID)) {
+    log(
+      `skipping offline publish: config belongs to run ${remoteState?.run?.runId ?? "unknown"}, ` +
+      `not current run ${RUN_ID}`
+    );
+    return;
+  }
+
+  const offlineState = {
+    ...remoteState,
+    status: "offline",
+    updatedAt: new Date().toISOString()
+  };
+  commitPublishedFiles(dir, offlineState, "runner stopped: mark config offline");
+  pushWithLease(dir, expectedSha);
   log(`marked origin/${BRANCH} offline`);
 }
 
 // ------------------------------------------------------------------ children
 
-const children = [];
-
 function start(name, command, args, { env = {}, onOutput, fatalOnExit = true } = {}) {
-  const shouldShutdownOnExit = () => typeof fatalOnExit === "function" ? Boolean(fatalOnExit()) : Boolean(fatalOnExit);
-  const child = spawn(command, args, { cwd: ROOT, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+  const shouldShutdownOnExit = () =>
+    typeof fatalOnExit === "function" ? Boolean(fatalOnExit()) : Boolean(fatalOnExit);
+
+  const child = spawn(command, args, {
+    cwd: ROOT,
+    env: { ...process.env, ...env },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+
   const handle = streamName => chunk => {
-    const text = chunk.toString();
+    const output = chunk.toString();
     try {
-      fs.appendFileSync(path.join(RUNTIME, `${name}.log`), text);
+      fs.appendFileSync(path.join(RUNTIME, `${name}.log`), output);
     } catch (error) {
       log(`${name} could not write its log: ${error.message}`);
     }
-    // Mirror both streams into Actions. Prefixing the stream makes the real
-    // cloudflared failure distinguishable from the runner's own messages.
-    for (const line of text.split(/\r?\n/).filter(Boolean)) {
+
+    for (const line of output.split(/\r?\n/).filter(Boolean)) {
       log(`[${name}:${streamName}] ${line}`);
     }
-    onOutput?.(text);
+    onOutput?.(output);
   };
+
   child.stdout.on("data", handle("stdout"));
   child.stderr.on("data", handle("stderr"));
   child.on("error", error => {
     log(`${name} spawn error: ${error.stack || error.message}`);
-    if (!shuttingDown && shouldShutdownOnExit()) void shutdown(`${name} could not start`, 1);
+    if (!shuttingDown && shouldShutdownOnExit()) {
+      void shutdown(`${name} could not start`, 1);
+    }
   });
-  // `close` fires after stdout/stderr have closed. Using `exit` here can start
-  // shutdown while cloudflared's final diagnostic is still buffered.
   child.on("close", (code, signal) => {
     if (shuttingDown) return;
     log(`${name} closed (code=${code} signal=${signal})`);
     if (shouldShutdownOnExit()) void shutdown(`${name} exited`, 1);
   });
+
   children.push(child);
   return child;
 }
+
+function isRunning(child) {
+  return Boolean(child) && child.exitCode === null && child.signalCode === null;
+}
+
+async function stopChild(child) {
+  if (!isRunning(child)) return;
+
+  const closed = new Promise(resolve => child.once("close", resolve));
+  child.kill("SIGTERM");
+  const timedOut = await Promise.race([
+    closed.then(() => false),
+    sleep(5000).then(() => true)
+  ]);
+
+  if (timedOut && isRunning(child)) {
+    child.kill("SIGKILL");
+    await Promise.race([closed, sleep(2000)]);
+  }
+}
+
 function waitForPort(port, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve, reject) => {
     const attempt = () => {
       const socket = net.connect(port, "127.0.0.1");
-      socket.once("connect", () => { socket.destroy(); resolve(); });
+      socket.setTimeout(1500);
+      socket.once("connect", () => {
+        socket.destroy();
+        resolve();
+      });
+      socket.once("timeout", () => {
+        socket.destroy();
+        if (Date.now() >= deadline) reject(new Error(`port ${port} did not open within ${timeoutMs}ms`));
+        else setTimeout(attempt, 500);
+      });
       socket.once("error", () => {
         socket.destroy();
-        if (Date.now() > deadline) reject(new Error(`port ${port} did not open within ${timeoutMs}ms`));
+        if (Date.now() >= deadline) reject(new Error(`port ${port} did not open within ${timeoutMs}ms`));
         else setTimeout(attempt, 500);
       });
     };
@@ -177,20 +310,28 @@ function waitForPort(port, timeoutMs = 30000) {
 
 async function waitForHealth(timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
+  let lastError = "no response";
+
   while (Date.now() < deadline) {
     try {
-      const response = await fetch(`http://127.0.0.1:${RELAY_PORT}/healthz`);
+      const response = await fetch(`http://127.0.0.1:${RELAY_PORT}/healthz`, {
+        signal: AbortSignal.timeout(5000)
+      });
       if (response.ok) return;
-    } catch { /* relay not up yet */ }
+      lastError = `HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`;
+    } catch (error) {
+      lastError = formatError(error);
+    }
     await sleep(500);
   }
-  throw new Error("relay health check timed out");
+
+  throw new Error(`relay health check timed out: ${lastError}`);
 }
 
 function readTunnelUrl() {
   try {
-    const logText = fs.readFileSync(path.join(RUNTIME, "cloudflared.log"), "utf8");
-    return logText.match(/https:\/\/[-a-z0-9]+\.trycloudflare\.com/i)?.[0] ?? null;
+    const logText = fs.readFileSync(LOG_FILE, "utf8");
+    return logText.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i)?.[0] ?? null;
   } catch {
     return null;
   }
@@ -200,23 +341,25 @@ async function waitForTunnelUrl(timeoutMs = 120000, child = null) {
   const deadline = Date.now() + timeoutMs;
   let closed = null;
   const onClose = (code, signal) => { closed = { code, signal }; };
+
   if (child) {
-    if (child.exitCode !== null || child.signalCode !== null) {
+    if (!isRunning(child)) {
       closed = { code: child.exitCode, signal: child.signalCode };
     } else {
       child.once("close", onClose);
     }
   }
+
   try {
     while (Date.now() < deadline) {
       const url = readTunnelUrl();
       if (url) return url;
       if (closed) {
         let output = "";
-        try { output = fs.readFileSync(path.join(RUNTIME, "cloudflared.log"), "utf8"); } catch {}
+        try { output = fs.readFileSync(LOG_FILE, "utf8"); } catch {}
         throw new Error(
-          `cloudflared closed before publishing a Quick Tunnel URL (code=${closed.code} signal=${closed.signal}).\n` +
-          output.slice(-6000)
+          `cloudflared closed before publishing a Quick Tunnel URL ` +
+          `(code=${closed.code} signal=${closed.signal}).\n${output.slice(-6000)}`
         );
       }
       await sleep(500);
@@ -227,110 +370,226 @@ async function waitForTunnelUrl(timeoutMs = 120000, child = null) {
   }
 }
 
-async function stopTunnelAttempt(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const closed = new Promise(resolve => child.once("close", resolve));
-  child.kill("SIGTERM");
-  const timedOut = await Promise.race([closed.then(() => false), sleep(5000).then(() => true)]);
-  if (timedOut && child.exitCode === null && child.signalCode === null) {
-    child.kill("SIGKILL");
-    await Promise.race([closed, sleep(2000)]);
+async function waitForTunnelConnection(child, timeoutMs = 60000) {
+  const deadline = Date.now() + timeoutMs;
+  let closed = null;
+  const onClose = (code, signal) => { closed = { code, signal }; };
+  if (!isRunning(child)) {
+    throw retryableTunnelError("cloudflared exited before registering its tunnel connection", "connect");
+  }
+  child.once("close", onClose);
+
+  try {
+    while (Date.now() < deadline) {
+      if (closed || !isRunning(child)) {
+        throw retryableTunnelError(
+          `cloudflared exited before registering its tunnel connection (code=${closed?.code ?? child.exitCode} signal=${closed?.signal ?? child.signalCode})`,
+          "connect"
+        );
+      }
+
+      let output = "";
+      try { output = fs.readFileSync(LOG_FILE, "utf8"); } catch {}
+      if (/Registered tunnel connection/i.test(output)) {
+        log("Cloudflare tunnel connection registered");
+        return;
+      }
+
+      // A printed trycloudflare URL does not, by itself, prove that the
+      // connector has registered its edge connection.
+      await sleep(500);
+    }
+
+    throw retryableTunnelError(
+      `cloudflared did not register a tunnel connection within ${timeoutMs}ms`,
+      "connect"
+    );
+  } finally {
+    child.off("close", onClose);
   }
 }
 
-async function startQuickTunnelWithRetry(extraArgs) {
-  const maxAttempts = 4;
-  const backoffMs = [60000, 120000, 240000];
-  const logFile = path.join(RUNTIME, "cloudflared.log");
+function errorCode(error) {
+  let current = error;
+  for (let depth = 0; current && depth < 5; depth++, current = current.cause) {
+    if (typeof current.code === "string") return current.code;
+    if (typeof current.errno === "string") return current.errno;
+  }
+  return null;
+}
+
+function formatError(error) {
+  const code = errorCode(error);
+  const message = error?.message || String(error);
+  return code && !message.includes(code) ? `${message} (${code})` : message;
+}
+
+const DNS_ERROR_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "ENODATA", "ENONAME"]);
+const TRANSIENT_NETWORK_CODES = new Set([
+  ...DNS_ERROR_CODES,
+  "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH",
+  "EPIPE", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "ERR_SOCKET_CONNECTION_TIMEOUT"
+]);
+
+function isRetryableFetchError(error) {
+  const code = errorCode(error);
+  return TRANSIENT_NETWORK_CODES.has(code) ||
+    error?.name === "TimeoutError" || error?.name === "AbortError";
+}
+
+async function dohLookup(label, endpoint) {
+  try {
+    const response = await fetch(endpoint, {
+      headers: { accept: "application/dns-json" },
+      signal: AbortSignal.timeout(5000)
+    });
+    if (!response.ok) {
+      log(`DNS ${label}: DoH returned HTTP ${response.status}`);
+      return;
+    }
+
+    const data = await response.json();
+    const statusNames = { 0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP", 5: "REFUSED" };
+    const answers = (data.Answer || []).map(record => `${record.type}:${record.data}`);
+    log(`DNS ${label}: ${statusNames[data.Status] || `status=${data.Status}`} answers=${answers.join(",") || "none"}`);
+  } catch (error) {
+    log(`DNS ${label} DoH failed: ${formatError(error)}`);
+  }
+}
+
+async function diagnoseTunnelDNS(host) {
+  log(`DNS diagnostics for ${host}`);
+  log(`System DNS servers: ${dns.getServers().join(", ") || "OS default"}`);
+
+  let lookupTimer = null;
+  try {
+    const addresses = await Promise.race([
+      dns.promises.lookup(host, { all: true, verbatim: true }),
+      new Promise((_, reject) => {
+        lookupTimer = setTimeout(() => {
+          const timeout = new Error("system DNS lookup timed out");
+          timeout.code = "ETIMEDOUT";
+          reject(timeout);
+        }, 5000);
+      })
+    ]);
+    log(`DNS OS lookup: ${JSON.stringify(addresses)}`);
+  } catch (error) {
+    log(`DNS OS lookup failed: ${formatError(error)}`);
+  } finally {
+    if (lookupTimer) clearTimeout(lookupTimer);
+  }
+
+  for (const server of ["1.1.1.1", "8.8.8.8"]) {
+    const resolver = new Resolver();
+    resolver.setServers([server]);
+    let timer = null;
+    try {
+      const records = await Promise.race([
+        resolver.resolve4(host),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            resolver.cancel();
+            const timeout = new Error(`DNS query to ${server} timed out`);
+            timeout.code = "ETIMEDOUT";
+            reject(timeout);
+          }, 5000);
+        })
+      ]);
+      log(`DNS ${server} A records: ${records.join(", ")}`);
+    } catch (error) {
+      log(`DNS ${server} A lookup failed: ${formatError(error)}`);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  const name = encodeURIComponent(host);
+  await Promise.all([
+    dohLookup("Cloudflare DoH", `https://cloudflare-dns.com/dns-query?name=${name}&type=A`),
+    dohLookup("Google DoH", `https://dns.google/resolve?name=${name}&type=A`)
+  ]);
+}
+
+function retryableTunnelError(message, stage, cause = null) {
+  const error = new Error(message, cause ? { cause } : undefined);
+  error.name = "RetryableTunnelError";
+  error.retryable = true;
+  error.stage = stage;
+  return error;
+}
+
+async function createQuickTunnelAttempt(extraArgs, attemptNumber) {
+  fs.writeFileSync(LOG_FILE, "");
+  log(`starting Cloudflare Quick Tunnel (attempt ${attemptNumber}/${MAX_TUNNEL_ATTEMPTS})`);
+
+  // While the tunnel is being validated, its exit is handled by this attempt's
+  // retry loop. Only an already validated tunnel is fatal if it later exits.
+  const lifecycle = { active: false };
   const commandArgs = [
     "tunnel", "--no-autoupdate", "--url",
     `http://127.0.0.1:${RELAY_PORT}`,
     ...extraArgs
   ];
+  const child = start("cloudflared", CLOUDFLARED_BIN, commandArgs, {
+    fatalOnExit: () => lifecycle.active
+  });
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    // Never let a stale URL from a previous failed attempt be accepted.
-    fs.writeFileSync(logFile, "");
-    log(`starting Cloudflare Quick Tunnel (attempt ${attempt}/${maxAttempts})`);
-    let tunnelReady = false;
-    const child = start("cloudflared", CLOUDFLARED_BIN, commandArgs, { fatalOnExit: () => tunnelReady });
-
-    try {
-      const publicUrl = await waitForTunnelUrl(120000, child);
-      if (child.exitCode !== null || child.signalCode !== null) {
-        throw new Error(`cloudflared exited immediately after announcing ${publicUrl} (code=${child.exitCode} signal=${child.signalCode})`);
-      }
-      tunnelReady = true;
-      log(`Quick Tunnel URL obtained on attempt ${attempt}/${maxAttempts}`);
-      return publicUrl;
-    } catch (error) {
-      let output = "";
-      try { output = fs.readFileSync(logFile, "utf8"); } catch {}
-      await stopTunnelAttempt(child);
-      const diagnostic = `${error.message}\n${output}`;
-      const isRateLimited = /\b429\b|Tunnelstore request failed|rate.?limit/i.test(diagnostic);
-
-      if (!isRateLimited || attempt === maxAttempts) {
-        throw new Error(
-          `Cloudflare Quick Tunnel provisioning failed${isRateLimited ? ` after ${attempt} rate-limited attempts` : ""}.\n` +
-          diagnostic.slice(-8000)
-        );
-      }
-
-      const delay = backoffMs[attempt - 1];
-      log(`Cloudflare rejected Quick Tunnel provisioning with HTTP 429; retrying in ${Math.round(delay / 1000)}s (${attempt + 1}/${maxAttempts})`);
-      await sleep(delay);
+  try {
+    const publicUrl = await waitForTunnelUrl(120000, child);
+    await waitForTunnelConnection(child, 60000);
+    if (!isRunning(child)) {
+      throw new Error(`cloudflared exited immediately after announcing ${publicUrl}`);
     }
-  }
-
-  throw new Error("Cloudflare Quick Tunnel could not be provisioned after retries");
-}
-
-
-async function diagnoseTunnelDNS(host) {
-  log(`DNS diagnostics for ${host}`);
-  log(`System DNS: ${dns.getServers().join(", ")}`);
-
-  const tests = [
-    [
-      "OS lookup",
-      () => dns.promises.lookup(host, { all: true })
-    ]
-  ];
-
-  for (const server of ["1.1.1.1", "8.8.8.8"]) {
-    const resolver = new Resolver();
-    resolver.setServers([server]);
-
-    tests.push([
-      `${server} A record`,
-      () => resolver.resolve4(host)
-    ]);
-  }
-
-  for (const [name, test] of tests) {
-    try {
-      const result = await test();
-      log(`DNS ${name}: ${JSON.stringify(result)}`);
-    } catch (error) {
-      log(`DNS ${name} FAILED: ${error.code || error.message}`);
+    const parsed = new URL(publicUrl);
+    if (parsed.protocol !== "https:" || !parsed.hostname.endsWith(".trycloudflare.com")) {
+      throw new Error(`cloudflared returned an unexpected Quick Tunnel URL: ${publicUrl}`);
     }
+
+    log(`Quick Tunnel URL obtained on attempt ${attemptNumber}/${MAX_TUNNEL_ATTEMPTS}`);
+    return {
+      publicUrl,
+      host: parsed.hostname,
+      child,
+      activate() { lifecycle.active = true; },
+      deactivate() { lifecycle.active = false; }
+    };
+  } catch (error) {
+    lifecycle.active = false;
+    let output = "";
+    try { output = fs.readFileSync(LOG_FILE, "utf8"); } catch {}
+    await stopChild(child);
+
+    const diagnostic = `${error.message}\n${output}`;
+    const permanent = /unknown flag|flag provided but not defined|unknown command|permission denied|executable file not found|no such file or directory/i.test(diagnostic);
+    const retryable = !permanent;
+    const wrapped = new Error(
+      `Cloudflare Quick Tunnel creation failed${/\b429\b|Tunnelstore request failed|rate.?limit/i.test(diagnostic) ? " (HTTP 429 rate limited)" : ""}.\n` +
+      diagnostic.slice(-8000),
+      { cause: error }
+    );
+    wrapped.retryable = retryable;
+    wrapped.stage = "provision";
+    throw wrapped;
   }
 }
 
-// A Quick Tunnel is announced before the edge route is live, so the link is
-// only published once the public URL actually answers.
-async function waitForPublicHealth(publicUrl, timeoutMs = 180000) {
+async function waitForPublicHealth(session, timeoutMs = PUBLIC_HEALTH_TIMEOUT_MS) {
   const deadline = Date.now() + timeoutMs;
   let attempt = 0;
-  let lastError = "No response";
+  let lastError = "no response";
+  let lastLogAt = 0;
 
   while (Date.now() < deadline) {
-    attempt++;
+    if (!isRunning(session.child)) {
+      throw retryableTunnelError("cloudflared exited while public health was being checked", "health");
+    }
 
+    attempt++;
     try {
-      const response = await fetch(`${publicUrl}/healthz`, {
-        signal: AbortSignal.timeout(8000)
+      const response = await fetch(`${session.publicUrl}/healthz`, {
+        signal: AbortSignal.timeout(8000),
+        redirect: "manual"
       });
 
       if (response.ok) {
@@ -338,48 +597,117 @@ async function waitForPublicHealth(publicUrl, timeoutMs = 180000) {
         return;
       }
 
-      const body = (await response.text()).slice(0, 300);
+      const body = (await response.text()).slice(0, 500).replace(/\s+/g, " ");
+      lastError = `HTTP ${response.status}${body ? `: ${body}` : ""}`;
 
-      lastError = `HTTP ${response.status}: ${body}`;
-
+      // During Quick Tunnel startup, even an edge 4xx can be a transient
+      // route/hostname state. Keep polling this hostname for a bounded window;
+      // if it never returns 200, the outer loop retires it and provisions a new one.
     } catch (error) {
-      lastError = `${error.name}: ${error.message}`;
+      if (error?.retryable === false) throw error;
+      lastError = formatError(error);
+      const code = errorCode(error);
 
-      if (error.cause?.code) {
-        lastError += ` (${error.cause.code})`;
+      if (!isRetryableFetchError(error) && !DNS_ERROR_CODES.has(code) && error?.retryable !== true) {
+        const permanent = new Error(`public health check failed: ${lastError}`, { cause: error });
+        permanent.retryable = false;
+        permanent.stage = "health";
+        throw permanent;
       }
     }
 
-    log(`Health check ${attempt} failed: ${lastError}`);
-
+    const now = Date.now();
+    if (now - lastLogAt >= 15000) {
+      log(`Public health attempt ${attempt} not ready: ${lastError}`);
+      lastLogAt = now;
+    }
     await sleep(3000);
   }
 
-  throw new Error(
-    `${publicUrl} did not become reachable. Last error: ${lastError}`
+  const timeoutError = retryableTunnelError(
+    `${session.publicUrl} did not become reachable within ${timeoutMs}ms; last error: ${lastError}`,
+    "health"
   );
+  throw timeoutError;
 }
+
+async function establishQuickTunnel(extraArgs) {
+  const backoffMs = [60000, 120000, 240000];
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= MAX_TUNNEL_ATTEMPTS; attempt++) {
+    let session = null;
+    try {
+      session = await createQuickTunnelAttempt(extraArgs, attempt);
+      log(`tunnel announced: ${session.publicUrl}`);
+      await diagnoseTunnelDNS(session.host);
+      await waitForPublicHealth(session);
+
+      if (!isRunning(session.child)) {
+        throw retryableTunnelError("cloudflared exited after the health check", "health");
+      }
+
+      session.activate();
+      log("tunnel is reachable");
+      return session;
+    } catch (error) {
+      lastError = error;
+      if (session) {
+        session.deactivate();
+        await stopChild(session.child);
+      }
+
+      if (error.retryable === false || attempt === MAX_TUNNEL_ATTEMPTS) {
+        throw new Error(
+          `Cloudflare tunnel could not be made reachable after ${attempt} attempt(s). ` +
+          `Last stage: ${error.stage || "unknown"}. ${error.message}`
+        );
+      }
+
+      const delay = backoffMs[Math.min(attempt - 1, backoffMs.length - 1)];
+      log(
+        `Tunnel attempt ${attempt}/${MAX_TUNNEL_ATTEMPTS} failed during ${error.stage || "startup"}: ` +
+        `${error.message.slice(0, 700)}. Recreating tunnel in ${Math.round(delay / 1000)}s.`
+      );
+      await sleep(delay);
+    }
+  }
+
+  throw new Error(`Cloudflare tunnel startup failed: ${lastError?.message || "unknown error"}`);
+}
+
 // ---------------------------------------------------------------------- main
 
-let shuttingDown = false;
-let state = null;
-
 async function shutdown(reason, code = 0) {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  log(`shutting down: ${reason}`);
-  try {
-    if (state) publish({ ...state, status: "offline", updatedAt: new Date().toISOString() }, "runner stopped: mark config offline");
-  } catch (error) {
-    log(`could not publish offline state: ${error.message}`);
-  }
-  for (const child of children) child.kill("SIGTERM");
-  await sleep(300);
-  process.exit(code);
+  if (shutdownPromise) return shutdownPromise;
+
+  shutdownPromise = (async () => {
+    shuttingDown = true;
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+
+    log(`shutting down: ${reason}`);
+    if (state) {
+      try {
+        publish(
+          { ...state, status: "offline", updatedAt: new Date().toISOString() },
+          "runner stopped: mark config offline"
+        );
+      } catch (error) {
+        log(`could not publish offline state: ${error.message}`);
+      }
+    }
+
+    await Promise.all(children.map(child => stopChild(child)));
+    process.exit(code);
+  })();
+
+  return shutdownPromise;
 }
 
 async function run() {
-  // A fresh runtime dir guarantees no stale tunnel URL or log is reused.
   fs.rmSync(RUNTIME, { recursive: true, force: true });
   fs.mkdirSync(RUNTIME, { recursive: true });
 
@@ -393,27 +721,32 @@ async function run() {
   fs.writeFileSync(xrayConfig, config);
 
   log("starting xray");
-  start("xray", XRAY_BIN, ["run", "-c", xrayConfig]);
+  const xray = start("xray", XRAY_BIN, ["run", "-c", xrayConfig]);
   await waitForPort(VLESS.port);
   await waitForPort(VMESS.port);
+  if (!isRunning(xray)) throw new Error("Xray exited before both inbound ports became ready");
 
   log("starting relay");
-  start("relay", process.execPath, [path.join(ROOT, "runner", "relay.mjs")], {
+  const relay = start("relay", process.execPath, [path.join(ROOT, "runner", "relay.mjs")], {
     env: { RELAY_PORT: String(RELAY_PORT), LINKS_FILE }
   });
   await waitForHealth();
+  if (!isRunning(relay)) throw new Error("relay exited before its health endpoint became ready");
 
-  log("starting cloudflared quick tunnel with bounded 429 retries");
-  const extraArgs = (process.env.CLOUDFLARED_EXTRA_ARGS || "").split(" ").filter(Boolean);
-  const publicUrl = await startQuickTunnelWithRetry(extraArgs);
-  const host = new URL(publicUrl).hostname;
-  log(`tunnel announced: ${publicUrl}`);
-  await diagnoseTunnelDNS(host);
-  await waitForPublicHealth(publicUrl);
-  log("tunnel is reachable");
+  log("starting Cloudflare Quick Tunnel with provisioning and public-health retries");
+  const extraArgs = (process.env.CLOUDFLARED_EXTRA_ARGS || "").split(/\s+/).filter(Boolean);
+  const tunnel = await establishQuickTunnel(extraArgs);
+  const { host, publicUrl } = tunnel;
 
-  const { links, subscription } = buildLinks({ uuid, host, vlessPath: VLESS.path, vmessPath: VMESS.path, tag: TAG });
+  const { links, subscription } = buildLinks({
+    uuid,
+    host,
+    vlessPath: VLESS.path,
+    vmessPath: VMESS.path,
+    tag: TAG
+  });
   const startedAt = new Date();
+
   state = {
     status: "online",
     tag: TAG,
@@ -424,7 +757,7 @@ async function run() {
     updatedAt: startedAt.toISOString(),
     run: {
       repository: process.env.GITHUB_REPOSITORY ?? null,
-      runId: process.env.GITHUB_RUN_ID ?? null,
+      runId: RUN_ID,
       sha: process.env.GITHUB_SHA ?? null
     },
     subscriptionUrl: `${publicUrl}/sub`,
@@ -435,8 +768,9 @@ async function run() {
   fs.writeFileSync(LINKS_FILE, JSON.stringify(state, null, 2));
   publish(state, `config online: ${host}`);
 
-  for (const link of links) console.log(`[runner] ${link.name}: ${link.uri}`);
-  console.log(`[runner] subscription: ${state.subscriptionUrl}`);
+  for (const link of links) log(`${link.name}: ${link.uri}`);
+  log(`subscription: ${state.subscriptionUrl}`);
+
   if (process.env.GITHUB_STEP_SUMMARY) {
     const rows = links.map(link => `| ${link.name} | \`${link.uri}\` |`).join("\n");
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
@@ -453,24 +787,25 @@ async function run() {
     ].join("\n"));
   }
 
-  const heartbeat = setInterval(() => {
+  heartbeatTimer = setInterval(() => {
     state = { ...state, updatedAt: new Date().toISOString() };
     fs.writeFileSync(LINKS_FILE, JSON.stringify(state, null, 2));
     try {
       publish(state, `heartbeat ${state.updatedAt}`);
     } catch (error) {
       log(`heartbeat publish failed: ${error.message}`);
+      if (error instanceof SupersededRunError) {
+        void shutdown("a newer workflow run superseded this runner", 0);
+      }
     }
   }, HEARTBEAT_SECONDS * 1000);
 
-  // The workflow keeps this process alive until the job timeout or a cancel.
   await new Promise(resolve => setTimeout(resolve, DURATION_MINUTES * 60_000));
-  clearInterval(heartbeat);
-  await shutdown("duration elapsed");
+  await shutdown("duration elapsed", 0);
 }
 
-process.on("SIGINT", () => void shutdown("SIGINT"));
-process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT", 0));
+process.on("SIGTERM", () => void shutdown("SIGTERM", 0));
 
 const offlineMode = process.argv.includes("--offline");
 try {
@@ -481,7 +816,8 @@ try {
     await run();
   }
 } catch (error) {
-  log(`fatal: ${error.message}`);
-  if (state) await shutdown("fatal error", 1);
-  process.exit(1);
+  log(`fatal: ${error.stack || error.message}`);
+  // Always stop child processes, even when startup fails before publishing an
+  // online state. Previously, a pre-publication failure could leave orphans.
+  await shutdown("fatal error", 1);
 }
