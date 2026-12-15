@@ -71,6 +71,8 @@ jobs:
           DURATION_MINUTES: ${{ inputs.duration_minutes }}
           HEARTBEAT_SECONDS: ${{ inputs.heartbeat_seconds }}
           CONFIG_TAG: ${{ inputs.tag }}
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          CLOUDFLARE_TUNNEL_URL: ${{ vars.CLOUDFLARE_TUNNEL_URL }}
         run: node runner/start.mjs
 
       - name: Mark the published config offline
