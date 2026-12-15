@@ -40,8 +40,10 @@ const RELAY_PORT = integerEnv("RELAY_PORT", 8080, 1, 65535);
 const HEARTBEAT_SECONDS = integerEnv("HEARTBEAT_SECONDS", 120, 30, 3600);
 const DURATION_MINUTES = integerEnv("DURATION_MINUTES", 330, 1, 350);
 const PUBLIC_HEALTH_TIMEOUT_MS = integerEnv("PUBLIC_HEALTH_TIMEOUT_MS", 120000, 15000, 300000);
-const AUTHORITATIVE_DNS_TIMEOUT_MS = integerEnv("AUTHORITATIVE_DNS_TIMEOUT_MS", 120000, 15000, 300000);
-const MAX_TUNNEL_ATTEMPTS = integerEnv("MAX_TUNNEL_ATTEMPTS", 4, 1, 8);
+// Cloudflare's own Quick Tunnel component tests allow up to four minutes for
+// a newly allocated trycloudflare.com hostname to become reachable.
+const AUTHORITATIVE_DNS_TIMEOUT_MS = integerEnv("AUTHORITATIVE_DNS_TIMEOUT_MS", 240000, 15000, 600000);
+const MAX_TUNNEL_ATTEMPTS = integerEnv("MAX_TUNNEL_ATTEMPTS", 5, 1, 8);
 const TAG = process.env.CONFIG_TAG || "GH-Runner";
 const PUBLISH = !["false", "0", "no"].includes(String(process.env.PUBLISH || "true").toLowerCase());
 const BRANCH = process.env.CONFIG_BRANCH || "config";
@@ -792,7 +794,13 @@ async function establishQuickTunnel(extraArgs) {
         );
       }
 
-      const delay = backoffMs[Math.min(attempt - 1, backoffMs.length - 1)];
+      const rateLimited = /HTTP 429|rate.?limit/i.test(error.message);
+      const baseDelay = rateLimited ? 10000 : 60000;
+      const maxDelay = rateLimited ? 60000 : 240000;
+      const backoffCeiling = Math.min(maxDelay, baseDelay * 2 ** (attempt - 1));
+      // Match Cloudflare's own Quick Tunnel test strategy: exponential backoff
+      // with jitter for provisioning rate limits, rather than rapid retries.
+      const delay = Math.round(backoffCeiling * (0.5 + Math.random() * 0.5));
       log(
         `Tunnel attempt ${attempt}/${MAX_TUNNEL_ATTEMPTS} failed during ${error.stage || "startup"}: ` +
         `${error.message.slice(0, 700)}. Recreating tunnel in ${Math.round(delay / 1000)}s.`
