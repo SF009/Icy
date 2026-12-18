@@ -1,0 +1,28 @@
+{
+  "status": "offline",
+  "tag": "GH-Runner",
+  "publicUrl": "https://growing-transformation-switches-assessing.trycloudflare.com",
+  "startedAt": "2026-12-18T15:09:53.587Z",
+  "expiresAt": "2026-12-18T20:39:53.587Z",
+  "heartbeatSeconds": 120,
+  "updatedAt": "2026-12-18T20:39:58.609Z",
+  "run": {
+    "repository": "SF009/Icy",
+    "runId": "50323107503",
+    "sha": "be74f8b2fbc91118ede99c684269cfd886a491261ad67232eb54bf7958f06173"
+  },
+  "subscriptionUrl": "https://growing-transformation-switches-assessing.trycloudflare.com/sub",
+  "subscription": "dmxlc3M6Ly83M2VmM2U5MC0wZDI3LTRlNWMtYmVlYy1iMTE3YjkwNmQwYjRAZ3Jvd2luZy10cmFuc2Zvcm1hdGlvbi1zd2l0Y2hlcy1hc3Nlc3NpbmcudHJ5Y2xvdWRmbGFyZS5jb206NDQzP2VuY3J5cHRpb249bm9uZSZzZWN1cml0eT10bHMmc25pPWdyb3dpbmctdHJhbnNmb3JtYXRpb24tc3dpdGNoZXMtYXNzZXNzaW5nLnRyeWNsb3VkZmxhcmUuY29tJmZwPWNocm9tZSZ0eXBlPXdzJmhvc3Q9Z3Jvd2luZy10cmFuc2Zvcm1hdGlvbi1zd2l0Y2hlcy1hc3Nlc3NpbmcudHJ5Y2xvdWRmbGFyZS5jb20mcGF0aD0lMkZ3cyNHSC1SdW5uZXIlMjAlQzIlQjclMjBWTEVTUwp2bWVzczovL2V5SjJJam9pTWlJc0luQnpJam9pUjBndFVuVnVibVZ5SU1LM0lGWk5aWE56SWl3aVlXUmtJam9pWjNKdmQybHVaeTEwY21GdWMyWnZjbTFoZEdsdmJpMXpkMmwwWTJobGN5MWhjM05sYzNOcGJtY3VkSEo1WTJ4dmRXUm1iR0Z5WlM1amIyMGlMQ0p3YjNKMElqb2lORFF6SWl3aWFXUWlPaUkzTTJWbU0yVTVNQzB3WkRJM0xUUmxOV010WW1WbFl5MWlNVEUzWWprd05tUXdZalFpTENKaGFXUWlPaUl3SWl3aWMyTjVJam9pWVhWMGJ5SXNJbTVsZENJNkluZHpJaXdpZEhsd1pTSTZJbTV2Ym1VaUxDSm9iM04wSWpvaVozSnZkMmx1WnkxMGNtRnVjMlp2Y20xaGRHbHZiaTF6ZDJsMFkyaGxjeTFoYzNObGMzTnBibWN1ZEhKNVkyeHZkV1JtYkdGeVpTNWpiMjBpTENKd1lYUm9Jam9pTDNkek1pSXNJblJzY3lJNkluUnNjeUlzSW5OdWFTSTZJbWR5YjNkcGJtY3RkSEpoYm5ObWIzSnRZWFJwYjI0dGMzZHBkR05vWlhNdFlYTnpaWE56YVc1bkxuUnllV05zYjNWa1pteGhjbVV1WTI5dElpd2lZV3h3YmlJNkltZ3lMR2gwZEhBdk1TNHhJaXdpWm5BaU9pSmphSEp2YldVaWZRPT0=",
+  "links": [
+    {
+      "name": "GH-Runner · VLESS",
+      "protocol": "vless",
+      "uri": "vless://73ef3e90-0d27-4e5c-beec-b117b906d0b4@growing-transformation-switches-assessing.trycloudflare.com:443?encryption=none&security=tls&sni=growing-transformation-switches-assessing.trycloudflare.com&fp=chrome&type=ws&host=growing-transformation-switches-assessing.trycloudflare.com&path=%2Fws#GH-Runner%20%C2%B7%20VLESS"
+    },
+    {
+      "name": "GH-Runner · VMess",
+      "protocol": "vmess",
+      "uri": "vmess://eyJ2IjoiMiIsInBzIjoiR0gtUnVubmVyIMK3IFZNZXNzIiwiYWRkIjoiZ3Jvd2luZy10cmFuc2Zvcm1hdGlvbi1zd2l0Y2hlcy1hc3Nlc3NpbmcudHJ5Y2xvdWRmbGFyZS5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiI3M2VmM2U5MC0wZDI3LTRlNWMtYmVlYy1iMTE3YjkwNmQwYjQiLCJhaWQiOiIwIiwic2N5IjoiYXV0byIsIm5ldCI6IndzIiwidHlwZSI6Im5vbmUiLCJob3N0IjoiZ3Jvd2luZy10cmFuc2Zvcm1hdGlvbi1zd2l0Y2hlcy1hc3Nlc3NpbmcudHJ5Y2xvdWRmbGFyZS5jb20iLCJwYXRoIjoiL3dzMiIsInRscyI6InRscyIsInNuaSI6Imdyb3dpbmctdHJhbnNmb3JtYXRpb24tc3dpdGNoZXMtYXNzZXNzaW5nLnRyeWNsb3VkZmxhcmUuY29tIiwiYWxwbiI6ImgyLGh0dHAvMS4xIiwiZnAiOiJjaHJvbWUifQ=="
+    }
+  ]
+}
